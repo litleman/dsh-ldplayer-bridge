@@ -12,6 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { registerAdvisorTools } from "./advisor.js";
 
 const name = "ldplayer-bridge";
 const inject = ["tools"];
@@ -23,14 +24,18 @@ const DEFAULT_BRIDGE_DIR = path.resolve(here, "..");
 const Config = z.object({
   bridgeDir: z.string().default(DEFAULT_BRIDGE_DIR),
   defaultTimeoutSeconds: z.natural().min(10).max(900).default(180),
-  pollIntervalMs: z.natural().min(200).max(10000).default(500)
+  pollIntervalMs: z.natural().min(200).max(10000).default(500),
+  // 统一 advisor：auto 先探本地评审，不可用才落回雷电桥；actual_backend 永远如实上报。
+  advisorBackend: z.union([z.const("auto"), z.const("inproc"), z.const("ldplayer")]).default("auto"),
+  advisorTimeoutSeconds: z.natural().min(10).max(900).default(180),
+  // auto：advisor-toggle 在场就改名为 advisor_unified_*，否则用 advisor_*。
+  advisorToolPrefix: z.union([z.const("auto"), z.const("plain"), z.const("prefixed")]).default("auto")
 });
 
 const OK_ICON = "✔";
 const BAD_ICON = "✖";
 
-function readBridgeConfig(bridgeDir) {
-  const configPath = path.join(bridgeDir, "config.json");
+function readBridgeConfig(bridgeDir) {  const configPath = path.join(bridgeDir, "config.json");
   if (!fs.existsSync(configPath)) {
     throw new Error(
       `找不到 ${configPath}；先在 ${bridgeDir} 里运行 \`node bin/dsh-bridge.js init\`。`
@@ -39,13 +44,60 @@ function readBridgeConfig(bridgeDir) {
   return JSON.parse(fs.readFileSync(configPath, "utf8"));
 }
 
-const clientPromises = new Map();
-async function loadClient(bridgeDir, { timeoutMs = 20000 } = {}) {
+/**
+ * 失败任务是「已经点过发送、但无法确认回复归属」时，把当时的正文落一份笔记，
+ * 供人工核对。用户脚本不能写文件，所以这件事只能留在 DSH 侧做：
+ * 任务正文从 Bridge 的 /v1/tasks/<id> 取回（服务端有原文），目录与安全校验交给
+ * scripts/note-unattributed.js。
+ *
+ * 任何异常都必须静默：留痕失败不能改变任务本身的失败结果。
+ */
+async function writeUnattributedNote({ bridgeDir, client, taskId, errorLine, detail }) {
+  try {
+    const text = String(errorLine || "");
+    if (!/SENT_BUT_UNATTRIBUTED|NOT_SUBMITTED|CHAT_LIMIT/i.test(text)) return "";
+    const mod = await import(
+      pathToFileURL(path.join(bridgeDir, "scripts", "note-unattributed.js")).href
+    );
+    let body = "";
+    try {
+      // BridgeClient.getTask() 已经把 { task } 拆包，直接返回任务对象本身。
+      const fetched = await client.getTask(taskId);
+      body = String((fetched && fetched.text) || "");
+    } catch (e) {
+      body = "";
+    }
+    const config = readBridgeConfig(bridgeDir);
+    const target = typeof config.notesDir === "string" && config.notesDir.trim()
+      ? config.notesDir.trim()
+      : mod.DEFAULT_NOTES_DIR;
+    const result = mod.writeRawNote({
+      taskId,
+      text: body,
+      dir: target,
+      error: text,
+      detail: detail || {}
+    });
+    if (result && result.ok && result.file) {
+      return result.skipped ? `笔记已存在：${result.file}` : `笔记：${result.file}`;
+    }
+    return "";
+  } catch (e) {
+    return "";
+  }
+}
+
+const clientPromises = new Map();async function loadClient(bridgeDir, { timeoutMs = 20000 } = {}) {
   const clientPath = path.join(bridgeDir, "src", "client.js");
-  let promise = clientPromises.get(clientPath);
+  // 用 mtime 做 import 缓存键：DSH 进程里 ESM 模块缓存不会随插件重载清空，
+  // 改了 src/client.js 却还拿到旧模块的话，会出现「client.sleepNow is not a function」这种假故障。
+  let stamp = "0";
+  try { stamp = String(fs.statSync(clientPath).mtimeMs); } catch { stamp = "0"; }
+  const key = `${clientPath}?v=${stamp}`;
+  let promise = clientPromises.get(key);
   if (!promise) {
-    promise = import(pathToFileURL(clientPath).href);
-    clientPromises.set(clientPath, promise);
+    promise = import(pathToFileURL(clientPath).href + `?v=${stamp}`);
+    clientPromises.set(key, promise);
   }
   const mod = await promise;
   return new mod.BridgeClient(readBridgeConfig(bridgeDir), { timeoutMs });
@@ -83,11 +135,14 @@ function adbReverseList(config) {
 async function describeBridge(bridgeDir, timeoutMs) {
   const bridgeConfig = readBridgeConfig(bridgeDir);
   const client = await loadClient(bridgeDir, { timeoutMs });
-  const snapshot = { bridgeConfig, health: null, status: null, clients: [], error: null };
+  const snapshot = { bridgeConfig, health: null, status: null, clients: [], error: null, sleeping: false, sleep: null };
   try {
     snapshot.health = await client.health();
     snapshot.status = await client.status();
     snapshot.clients = Array.isArray(snapshot.status?.clients) ? snapshot.status.clients : [];
+    // 休眠时心跳本来就会停：这一位来自落盘的状态，不能用「有没有心跳」推断。
+    snapshot.sleeping = Boolean(snapshot.health?.sleeping ?? snapshot.status?.sleeping);
+    snapshot.sleep = snapshot.status?.sleep || null;
   } catch (err) {
     snapshot.error = err;
   }
@@ -107,14 +162,24 @@ function shortPage(page) {
 }
 
 function renderStatus(snapshot) {
-  const { bridgeConfig, health, status, clients, reverse, error } = snapshot;
+  const { bridgeConfig, health, status, clients, reverse, error, sleeping, sleep } = snapshot;
   const lines = [];
   const up = Boolean(health) && !error;
+  const asleep = Boolean(health?.sleeping ?? sleeping);
   lines.push(
     up
-      ? `${OK_ICON} Bridge 在线 ${bareHost(bridgeConfig)}（协议 ${health.protocol}，服务端 v${health.version || "?"}）`
+      ? asleep
+        ? `${OK_ICON} Bridge 在线 ${bareHost(bridgeConfig)}（协议 ${health.protocol}，服务端 v${health.version || "?"}）· 休眠中`
+        : `${OK_ICON} Bridge 在线 ${bareHost(bridgeConfig)}（协议 ${health.protocol}，服务端 v${health.version || "?"}）`
       : `${BAD_ICON} Bridge 不可达 ${bareHost(bridgeConfig)}：${error ? error.message : "未知错误"}；先运行 \`node bin/dsh-bridge.js serve\``
   );
+  if (asleep) {
+    const since = sleep?.sleeping_since ? `${Math.round(ageSeconds(sleep.sleeping_since) ?? 0)}s 前` : "?";
+    lines.push(
+      `${OK_ICON} 会话已休眠（${since}）：页面轮询与心跳定时器已停，Via 停在空白页，adb reverse 与模拟器进程保留；` +
+        `下一条任务会自动唤醒，也可用 gpt_wake 手动唤醒。`
+    );
+  }
   const counts = status && status.tasks;
   if (counts) {
     lines.push(
@@ -123,6 +188,11 @@ function renderStatus(snapshot) {
   }
   if (clients.length === 0) {
     lines.push(`${BAD_ICON} 没有 Via 客户端心跳：确认 Via 停在 https://chatgpt.com/，且页面右下角脚本已「启动」`);
+  } else if (asleep) {
+    const last = clients
+      .map((client) => `${client.client_id}（最后心跳 ${ageSeconds(client.last_seen_at) ?? "?"}s 前，脚本 v${client.script_version || "?"}）`)
+      .join("，");
+    lines.push(`${OK_ICON} 休眠期间心跳按设计停止：${last}`);
   } else {
     for (const client of clients) {
       const age = ageSeconds(client.last_seen_at);
@@ -229,9 +299,9 @@ const VIA_UPDATE_TAPS = [
   { x: 1856, y: 366, label: "进入设置" },
   { x: 600, y: 729, label: "进入脚本" },
   { x: 1871, y: 90, label: "点更新" },
-  // 「确定」在更新弹窗的右下角，y≈665（不是 699：699 落在按钮下方的空白里，
-  // 点了等于什么都没发生，脚本永远停在旧版本——2026-11-19 实测踩到）。
-  { x: 1165, y: 665, label: "确认更新" }
+  // 「确定」在更新弹窗的右下角，y=697（2026-11-25 真机实测：665 与 699 都落在
+  // 按钮外，点了等于什么都没发生，脚本永远停在旧版本；697 命中，脚本列表随即显示新版本）。
+  { x: 1165, y: 697, label: "确认更新" }
 ];
 
 async function installedScriptVersion(bridgeDir) {
@@ -345,9 +415,12 @@ async function ensureBridgeLink(bridgeDir, options = {}) {
   }
 
   let fresh = false;
+  let sleeping = false;
   try {
     const client = await loadClient(bridgeDir, { timeoutMs: 6000 });
     const status = await client.status();
+    sleeping = Boolean(status?.sleeping);
+    out.sleeping = sleeping;
     const clients = Array.isArray(status?.clients) ? status.clients : [];
     const ages = clients
       .map((c) => ageSeconds(c.last_seen_at))
@@ -356,6 +429,13 @@ async function ensureBridgeLink(bridgeDir, options = {}) {
     fresh = ages.some((age) => age <= staleSeconds);
   } catch (err) {
     out.error = out.error || err.message;
+  }
+
+  if (sleeping) {
+    // 休眠时没有心跳是设计内的：这里既不能判「页面挂了」，更不能重启 Via。
+    // 唤醒由 Bridge 的任务入口负责（/v1/tasks 会先唤醒再排队），watchdog 只补 reverse。
+    if (out.action === "none") out.action = "sleeping";
+    return out;
   }
 
   if (!fresh && relaunchVia) {
@@ -392,6 +472,138 @@ async function ensureBridgeLink(bridgeDir, options = {}) {
   return out;
 }
 
+/**
+ * 任务前的链路体检：Bridge 服务端 → adb reverse → Via 心跳。
+ * 休眠是正常状态：只补 reverse，绝不重开页面（唤醒由 Bridge 的任务入口负责）。
+ * 只有真的异常才自愈一次；仍不行就返回 ok=false，让调用方如实报错——不静默重试。
+ */
+async function prepareLink({ bridgeDir, relaunchVia = true, staleSeconds = 90, timeoutMs = 8000 }) {
+  const steps = [];
+  let snapshot = await describeBridge(bridgeDir, timeoutMs);
+
+  if (!snapshot.health) {
+    const boot = await ensureBridgeServer(bridgeDir);
+    steps.push(`Bridge 不可达，已尝试拉起：${boot.action}`);
+    snapshot = await describeBridge(bridgeDir, timeoutMs);
+  }
+
+  const bridgeConfig = snapshot.bridgeConfig;
+  const port = bridgeConfig.port;
+  const mapped =
+    Boolean(snapshot.reverse?.ok) &&
+    Array.isArray(snapshot.reverse.lines) &&
+    snapshot.reverse.lines.some((line) => line.includes(`tcp:${port}`));
+  if (!mapped && bridgeConfig.adbPath && fs.existsSync(bridgeConfig.adbPath)) {
+    const added = await adbRun(bridgeConfig, ["reverse", `tcp:${port}`, `tcp:${port}`]);
+    steps.push(
+      added.ok ? `已补 adb reverse tcp:${port}` : `adb reverse 失败：${added.stderr || "未知错误"}`
+    );
+    if (added.ok) snapshot = await describeBridge(bridgeDir, timeoutMs);
+  } else if (!mapped) {
+    steps.push("adb reverse 缺失，且 adbPath 未配置或文件不存在");
+  }
+
+  const heartbeatAgeOf = (snap) => {
+    const ages = (snap.clients || [])
+      .map((client) => ageSeconds(client.last_seen_at))
+      .filter((n) => Number.isFinite(n));
+    return ages.length ? Math.min(...ages) : null;
+  };
+
+  const sleeping = Boolean(snapshot.health?.sleeping ?? snapshot.sleeping);
+  let heartbeatAge = heartbeatAgeOf(snapshot);
+  if (snapshot.health && !sleeping && (heartbeatAge === null || heartbeatAge > staleSeconds)) {
+    const healed = await ensureBridgeLink(bridgeDir, { relaunchVia, staleSeconds });
+    steps.push(
+      `Via 心跳异常（${heartbeatAge === null ? "无心跳" : `${heartbeatAge}s 前`}），自愈：${healed.action}`
+    );
+    snapshot = await describeBridge(bridgeDir, timeoutMs);
+    heartbeatAge = heartbeatAgeOf(snapshot);
+  }
+
+  const nowSleeping = Boolean(snapshot.health?.sleeping ?? snapshot.sleeping);
+  if (!snapshot.health) {
+    steps.push(`自愈后仍不可达：${snapshot.error?.message || "未知错误"}`);
+    return {
+      ok: false,
+      sleeping: false,
+      steps,
+      heartbeatAge,
+      error: `Bridge 不可达：${snapshot.error?.message || "未知错误"}（检查 \`node bin/dsh-bridge.js serve\` 是否在跑）`,
+      config: snapshot.bridgeConfig
+    };
+  }
+  if (nowSleeping) {
+    steps.push("会话处于休眠：不重开页面，唤醒交给 Bridge 的任务入口");
+    return { ok: true, sleeping: true, steps, heartbeatAge, error: "", config: snapshot.bridgeConfig };
+  }
+  if (heartbeatAge === null || heartbeatAge > staleSeconds) {
+    return {
+      ok: false,
+      sleeping: false,
+      steps,
+      heartbeatAge,
+      error: `Via 页面没有心跳（${heartbeatAge === null ? "无" : `${heartbeatAge}s 前`}）：模拟器里 Via 必须停在 chatgpt.com，且页面右下角脚本已启动`,
+      config: snapshot.bridgeConfig
+    };
+  }
+  if (steps.length === 0) steps.push(`链路正常（心跳 ${heartbeatAge}s 前）`);
+  return { ok: true, sleeping: false, steps, heartbeatAge, error: "", config: snapshot.bridgeConfig };
+}
+
+/** 统一 advisor 的 ldplayer 后端：复用任务队列，让页面里的 ChatGPT 出裁决。 */
+async function runBridgeAdvisor({ bridgeDir, payload, timeoutSeconds, sessionId, pollIntervalMs }) {
+  const prep = await prepareLink({ bridgeDir, relaunchVia: true });
+  if (!prep.ok) {
+    return { ok: false, error: `${prep.error}｜${prep.steps.join("；")}`, reply: "", task_id: "", woken: false, note_path: "" };
+  }
+  const bridgeConfig = readBridgeConfig(bridgeDir);
+  const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
+  const budget = clampSeconds(timeoutSeconds, 180);
+  const task = await client.createTask({
+    text: payload,
+    sessionId: sessionId || "chatgpt-main",
+    timeoutSeconds: budget,
+    clientId: bridgeConfig.clientId
+  });
+  const { task: finished, elapsedMs, error } = await waitForTask(
+    client,
+    task.id,
+    Math.min(900, budget + 30),
+    pollIntervalMs
+  );
+  if (!finished) {
+    return {
+      ok: false,
+      error: `任务 ${task.id} 状态查询失败：${error ? error.message : "未知错误"}`,
+      reply: "",
+      task_id: task.id,
+      woken: prep.sleeping,
+      note_path: ""
+    };
+  }
+  if (finished.status !== "succeeded") {
+    const errorLine = toResultLine(finished, elapsedMs);
+    const notePath = await writeUnattributedNote({ bridgeDir, client, taskId: task.id, errorLine });
+    return {
+      ok: false,
+      error: `${errorLine}${prep.sleeping ? "（该任务来自休眠后的自动唤醒）" : ""}`,
+      reply: "",
+      task_id: task.id,
+      woken: prep.sleeping,
+      note_path: notePath
+    };
+  }
+  return {
+    ok: true,
+    error: "",
+    reply: finished.reply || "",
+    task_id: task.id,
+    woken: prep.sleeping,
+    note_path: ""
+  };
+}
+
 function apply(ctx, config) {
   const bridgeDir = path.resolve(config.bridgeDir || DEFAULT_BRIDGE_DIR);
   const defaultTimeoutSeconds = config.defaultTimeoutSeconds ?? 180;
@@ -426,7 +638,7 @@ function apply(ctx, config) {
     defineTool({
       name: "gpt_bridge_status",
       description:
-        "检查雷电模拟器 + Via + ChatGPT 桥接是否可用：Bridge 进程是否在线、任务队列计数、Via 页面脚本的心跳与 ready 状态、adb reverse 映射。在发送任务前先用它确认链路，或在 gpt_send_message 失败后用它定位问题。",
+        "检查雷电模拟器 + Via + ChatGPT 桥接是否可用：Bridge 进程是否在线、是否处于休眠、任务队列计数、Via 页面脚本的心跳与 ready 状态、adb reverse 映射。在发送任务前先用它确认链路，或在 gpt_send_message 失败后用它定位问题。休眠时 ok 仍为 true、sleeping 为 true（心跳按设计停了，不是链路断了）。",
       parameters: {},
       output: {
         schema: {
@@ -434,6 +646,7 @@ function apply(ctx, config) {
           additionalProperties: false,
           properties: {
             ok: { type: "boolean", required: true },
+            sleeping: { type: "boolean", required: true },
             bridge: { type: "string", required: true },
             summary: { type: "string", required: true },
             clients: { type: "array", required: true, items: { type: "string" } }
@@ -443,9 +656,12 @@ function apply(ctx, config) {
       },
       async execute() {
         const snapshot = await describeBridge(bridgeDir, 8000);
-        const ok = Boolean(snapshot.health) && snapshot.clients.length > 0;
+        const sleeping = Boolean(snapshot.health?.sleeping ?? snapshot.sleeping);
+        // 休眠时心跳本来就是停的：判活只看服务端是否应答，不能要求有心跳。
+        const ok = Boolean(snapshot.health) && (sleeping || snapshot.clients.length > 0);
         return {
           ok,
+          sleeping,
           bridge: bareHost(snapshot.bridgeConfig),
           summary: renderStatus(snapshot),
           clients: snapshot.clients.map((client) => client.client_id)
@@ -490,12 +706,25 @@ function apply(ctx, config) {
       },
       timeoutMs: 960000,
       async execute(args) {
+        // 前置体检：服务端/反向映射/心跳，真的异常才自愈一次；休眠交给任务入口自动唤醒。
+        const prep = await prepareLink({ bridgeDir, relaunchVia: true });
+        if (!prep.ok) {
+          return {
+            ok: false,
+            task_id: "",
+            state: "preflight_failed",
+            page: "",
+            error: `${prep.error}｜${prep.steps.join("；")}`,
+            elapsed_ms: 0
+          };
+        }
         const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
         const task = await client.createTask({
           action: "new-chat",
           text: "",
           sessionId: "chatgpt-main",
-          timeoutSeconds: clampSeconds(args.timeout_seconds, 60)
+          timeoutSeconds: clampSeconds(args.timeout_seconds, 60),
+          clientId: prep.config.clientId
         });
         const { task: finished, elapsedMs, error } = await waitForTask(
           client,
@@ -570,7 +799,8 @@ function apply(ctx, config) {
             state: { type: "string", required: true },
             reply: { type: "string", required: true },
             error: { type: "string", required: true },
-            elapsed_ms: { type: "integer", required: true }
+            elapsed_ms: { type: "integer", required: true },
+            note: { type: "string", required: true }
           }
         },
         render: (_args, value) => [
@@ -583,15 +813,32 @@ function apply(ctx, config) {
       timeoutMs: 960000,
       async execute(args) {
         const bridgeConfig = readBridgeConfig(bridgeDir);
-        const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
         const timeoutSeconds = clampSeconds(args.timeout_seconds, defaultTimeoutSeconds);
+
+        // 前置体检：先探活，真的异常才自愈一次；休眠则等任务入口自动唤醒（最长 2×wakeTimeout）。
+        const prep = await prepareLink({ bridgeDir, relaunchVia: true });
+        if (!prep.ok) {
+          return {
+            ok: false,
+            task_id: "",
+            state: "preflight_failed",
+            reply: "",
+            error: `${prep.error}｜${prep.steps.join("；")}`,
+            note: "",
+            elapsed_ms: 0
+          };
+        }
+        const wakeNote = prep.sleeping ? "会话处于休眠，已自动唤醒后再发送。" : "";
+        const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
+        const view = (note) => (wakeNote ? `${wakeNote}${note}` : note);
 
         if (args.new_chat === true) {
           const chatTask = await client.createTask({
             action: "new-chat",
             text: "",
             sessionId: args.session || "chatgpt-main",
-            timeoutSeconds: Math.min(timeoutSeconds, 120)
+            timeoutSeconds: Math.min(timeoutSeconds, 120),
+            clientId: bridgeConfig.clientId
           });
           const fresh = await waitForTask(client, chatTask.id, chatTask.timeout_seconds || 120, pollIntervalMs);
           const state = fresh.task ? fresh.task.status : "unknown";
@@ -602,6 +849,7 @@ function apply(ctx, config) {
               state,
               reply: "",
               error: `新建对话失败，消息未发送：${fresh.task ? toResultLine(fresh.task, fresh.elapsedMs) : "状态查询失败"}`,
+              note: wakeNote,
               elapsed_ms: fresh.elapsedMs
             };
           }
@@ -622,6 +870,7 @@ function apply(ctx, config) {
             state: task.status || "queued",
             reply: "",
             error: "",
+            note: wakeNote,
             elapsed_ms: 0
           };
         }
@@ -639,16 +888,20 @@ function apply(ctx, config) {
             state: "unknown",
             reply: "",
             error: `任务 ${taskId} 状态查询失败：${error ? error.message : "未知错误"}`,
+            note: "",
             elapsed_ms: elapsedMs
           };
         }
         const ok = finished.status === "succeeded";
+        const errorLine = ok ? "" : toResultLine(finished, elapsedMs);
+        const note = view(ok ? "" : await writeUnattributedNote({ bridgeDir, client, taskId, errorLine }));
         return {
           ok,
           task_id: taskId,
           state: finished.status,
           reply: finished.reply || "",
-          error: ok ? "" : toResultLine(finished, elapsedMs),
+          error: errorLine,
+          note,
           elapsed_ms: elapsedMs
         };
       },
@@ -855,6 +1108,116 @@ function apply(ctx, config) {
       })
     })
   );
+  ctx.tools.register(
+    defineTool({
+      name: "gpt_sleep",
+      description:
+        "让雷电桥立刻进入休眠：停掉 Via 页面里的轮询与心跳定时器、把页面导航到一个空白页，保留 adb reverse 与 mark.via 进程、不动 cookie/登录态。空闲到 idleMinutes（默认 10 分钟）会自动进入，这里用于手动提前休眠。有排队/运行中的任务时默认拒绝（force 可强制）。",
+      parameters: {
+        reason: { type: "string", description: "休眠原因，仅用于日志，默认 manual。" },
+        force: { type: "boolean", description: "有排队任务也强制休眠（会让那些任务失败），默认 false。" }
+      },
+      output: {
+        schema: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            ok: { type: "boolean", required: true },
+            sleeping: { type: "boolean", required: true },
+            summary: { type: "string", required: true }
+          }
+        },
+        render: (_args, value) => [{ type: "text", text: value.summary }]
+      },
+      timeoutMs: 120000,
+      async execute(args) {
+        const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
+        let result;
+        try {
+          result = await client.sleepNow({ reason: args.reason || "manual", force: args.force === true });
+        } catch (err) {
+          return { ok: false, sleeping: false, summary: `休眠失败：${err.message}` };
+        }
+        const sleep = result.sleep || {};
+        const lines = [];
+        if (result.ok) {
+          lines.push("已进入休眠：页面轮询与心跳定时器已停，Via 停在空白页，adb reverse 与模拟器进程保留，未动登录态。");
+          if (sleep.sleeping_since) lines.push(`休眠起始：${sleep.sleeping_since}（空闲 ${sleep.idle_seconds ?? "?"}s）`);
+          lines.push("下一条任务会自动唤醒；也可用 gpt_wake 手动唤醒。gpt_bridge_status 会显示 sleeping:true。");
+        } else {
+          lines.push(`没有进入休眠：${result.error || result.reason || "未知原因"}`);
+          if (Array.isArray(result.steps) && result.steps.length) {
+            lines.push(`步骤：${result.steps.join("；")}`);
+          }
+          lines.push("（页面脚本不支持 sleep 指令时先升级 Via 用户脚本：gpt_install_userscript。）");
+        }
+        return { ok: Boolean(result.ok), sleeping: Boolean(result.sleeping), summary: lines.join("\n") };
+      },
+      presentCall: () => ({ card: "generic", title: "Sleep the GPT bridge", kind: "other", rawInput: {} })
+    })
+  );
+
+  ctx.tools.register(
+    defineTool({
+      name: "gpt_wake",
+      description:
+        "手动唤醒休眠中的雷电桥：恢复 chatgpt.com 页面并等它可交互（有输入框、已登录、心跳恢复）。默认超时 90s；超时会走一次完整自愈（adb reverse → 重开页面）再等一轮，仍失败就如实报错。发消息其实会自动唤醒，这个工具用于提前把页面热起来。",
+      parameters: {
+        reason: { type: "string", description: "唤醒原因，仅用于日志，默认 manual。" },
+        timeout_seconds: { type: "integer", description: "等待页面可交互的秒数上限，10–900，默认取 Bridge 配置（90）。" }
+      },
+      output: {
+        schema: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            ok: { type: "boolean", required: true },
+            sleeping: { type: "boolean", required: true },
+            summary: { type: "string", required: true }
+          }
+        },
+        render: (_args, value) => [{ type: "text", text: value.summary }]
+      },
+      timeoutMs: 300000,
+      async execute(args) {
+        const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
+        let result;
+        try {
+          result = await client.wakeNow({
+            reason: args.reason || "manual",
+            timeoutSeconds: Number.isFinite(Number(args.timeout_seconds)) ? Number(args.timeout_seconds) : undefined
+          });
+        } catch (err) {
+          return { ok: false, sleeping: false, summary: `唤醒请求失败：${err.message}` };
+        }
+        const sleep = result.sleep || {};
+        const lines = [];
+        if (result.ok) {
+          lines.push(
+            result.already_awake
+              ? "本来就是醒着的，没有做唤醒动作。"
+              : `已唤醒（用时 ${Math.round((result.elapsed_ms || 0) / 1000)}s${result.self_healed ? "，含一次自愈" : ""}）：页面可交互，心跳恢复。`
+          );
+          if (sleep.heartbeat_age_seconds !== null && sleep.heartbeat_age_seconds !== undefined) {
+            lines.push(`最近心跳：${sleep.heartbeat_age_seconds}s 前`);
+          }
+        } else {
+          lines.push(`唤醒失败：${result.error || "页面未就绪"}`);
+          if (Array.isArray(result.steps) && result.steps.length) lines.push(`步骤：${result.steps.join("；")}`);
+        }
+        return { ok: Boolean(result.ok), sleeping: Boolean(result.sleeping), summary: lines.join("\n") };
+      },
+      presentCall: () => ({ card: "generic", title: "Wake the GPT bridge", kind: "other", rawInput: {} })
+    })
+  );
+
+  registerAdvisorTools(ctx, {
+    bridgeDir,
+    config,
+    runBridgeAdvisor,
+    prepareLink,
+    pollIntervalMs
+  });
 }
 
 export { Config, apply, inject, name };

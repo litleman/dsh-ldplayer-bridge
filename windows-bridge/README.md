@@ -73,7 +73,7 @@ Via 端脚本有两种安装方式（二选一）：
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/v1/health` | `{"status":"ok","protocol":"v1.1","version":"0.2.0","server_time":…}` |
+| GET | `/v1/health` | `{"status":"ok","protocol":"v1.1","version":"0.2.0","sleeping":false,…}`——休眠时 `status` 仍是 `ok`，`sleeping:true` |
 | GET | `/v1/status` | 队列计数 + 客户端列表 |
 | GET | `/v1/clients` | 仅客户端心跳 |
 | GET | `/v1/tasks/next?client_id=&page=&ready=&generating=&v=` | 原子领取一条任务；无任务返回 `{"task":null}` |
@@ -83,6 +83,11 @@ Via 端脚本有两种安装方式（二选一）：
 | POST | `/v1/tasks/{id}/result` | `{client_id, status:"success"\|"error", reply?\|error?, completed?}` |
 | POST | `/v1/tasks/{id}/cancel` | 取消（终态任务返回 409） |
 | POST | `/v1/diag/page` | Via 页面把 DOM 诊断报告回传，落盘 `.state/page-report.json` |
+| GET | `/v1/sleep` | 休眠状态摘要（`sleeping`、`idle_seconds`、`heartbeat_age_seconds`、`last_error`…） |
+| POST | `/v1/sleep` | `{reason?, force?}` → 立即休眠；验证页面的心跳确实停了，停不下来就回滚并报错 |
+| POST | `/v1/wake` | `{reason?, timeout_seconds?}` → 唤醒并等页面可交互；超时走一次自愈后重试一次 |
+| GET | `/v1/sleep/wait?hold=25` | 休眠页内部用的长轮询（不是定时器），被 `wake` 放行后返回 `{wake:true,url}` |
+| GET | `/sleep/<token>` | 休眠空白页（白底、标题「休眠中」），只做 `location.replace` 回来 |
 | GET | `/install/<token>/<diagnostic\|bridge>.user.js` | 渲染好 token 的脚本（供 Via 安装，token 在路径里） |
 
 所有端点都必须带 `X-DSH-Token`；`/v1/tasks/next` 另受 `limits.minPollIntervalMs` 轮询节流（超频 429 `poll_too_fast`）。
@@ -102,6 +107,17 @@ Via 端脚本有两种安装方式（二选一）：
 - Bridge 重启：`.state/state.json` 里所有非终态任务重新入队，`notes` 记 `bridge_restarted`。
 - 重复回传：相同载荷 → `duplicate:true`（幂等），不同载荷 → `409 already_finished`；非租约持有者 → `409 not_lease_owner`。
 - 取消：`POST /v1/tasks/{id}/cancel` 只能从非终态进入 `cancelled`。
+
+## 6.5 休眠与唤醒（省资源 + 保登录）
+
+空闲 `sleep.idleMinutes`（默认 10 分钟）且队列里没有活时自动休眠：停掉页面的轮询与心跳定时器、把 Via 导航到一个空白页（`/sleep/<token>`，标题「休眠中」），**保留 `adb reverse` 与 `mark.via` 进程，不删 cookie、不清登录态、不杀模拟器**。收到新任务自动唤醒：先等 chatgpt.com 可交互（有输入框、已登录、心跳新鲜），再建任务；唤醒超时（默认 90s）走一次「adb reverse → 重开页面」自愈并重试一次，仍失败就如实报错。
+
+- 状态落盘在 `config.json`：`sleeping` / `sleeping_since` / `last_active_at`，Bridge 重启后一致；`sleep.enabled=false` 可关掉自动休眠。
+- 休眠期间 `GET /v1/health` 必须返回 `ok:true` + `sleeping:true`（不能报「Bridge 不在线」），`GET /v1/status` 的 `sleep` 摘要给出 `idle_seconds`/`heartbeat_age_seconds`/`last_error`。
+- 手动控制：`POST /v1/sleep`、`POST /v1/wake`，或插件里的 `gpt_sleep` / `gpt_wake`。
+- 状态机、自愈边界、日志事件与实测矩阵见 [docs/sleep-wake-self-heal.md](docs/sleep-wake-self-heal.md)。
+
+⚠️ 两条硬约束：休眠不改变任务队列语义（不会把未确认投递的任务重新入队），自愈只补链路、不自动重启 Bridge、不自动重发。
 
 ## 7. Via 脚本的两处关键细节
 
@@ -136,13 +152,21 @@ Via 端脚本有两种安装方式（二选一）：
 
 ## 10. 作为 DSH 插件在对话里直接用
 
-`dsh-plugin/` 是 DSH 标准插件包（`dsh-ldplayer-bridge`）：`export { name, inject, Config, apply }`，`apply(ctx)` 里用 `ctx.tools.register(defineTool(...))` 注册三个工具，和官方 `@deepseek-ai/dsh-tool-todo` 同构。
+`dsh-plugin/` 是 DSH 标准插件包（`dsh-ldplayer-bridge`）：`export { name, inject, Config, apply }`，`apply(ctx)` 里用 `ctx.tools.register(defineTool(...))` 注册工具，和官方 `@deepseek-ai/dsh-tool-todo` 同构。
 
 | 工具 | 用途 |
 |------|------|
-| `gpt_bridge_status` | Bridge 在线 / 队列计数 / Via 心跳与页面 / adb reverse |
-| `gpt_send_message` | 把提示词交给雷电里的 ChatGPT 并取回回复（`wait:false` 只建任务） |
+| `gpt_bridge_status` | Bridge 在线 / 队列计数 / Via 心跳与页面 / adb reverse / **`sleeping`** |
+| `gpt_send_message` | 把提示词交给雷电里的 ChatGPT 并取回回复（发送前先做服务端/reverse/页面三级体检；休眠会自动唤醒） |
+| `gpt_new_chat` | 在项目内新开一个空白会话（上下文满了先用它） |
 | `gpt_wait_reply` | 等一个已有 `task_id` 的结果 |
+| `gpt_install_userscript` | 把新版用户脚本装进模拟器的 Via |
+| `gpt_sleep` / `gpt_wake` | 手动休眠 / 唤醒（`reason`、`force`、`timeout_seconds`） |
+| `advisor_ask` / `advisor_plan` / `advisor_review` | 统一顾问入口：默认 `advisorBackend:"auto"` 先走进程内本地模型评审，不可用才改走雷电桥页面，`actual_backend` 标明真实后端；若本机已装 advisor-toggle（同名工具冲突）会自动改名 `advisor_unified_*` |
+
+顾问工具的三个配置键（插件 `Config`）：`advisorBackend: "auto"\|"inproc"\|"ldplayer"`、`advisorTimeoutSeconds`（默认 180）、`advisorToolPrefix: "auto"\|"plain"\|"prefixed"`。降级时返回正文里必有一句「已改走雷电桥，原因：…」，不会静默切换。
+
+> 注意：本机 18765 端口是**本 bridge 自己的** HTTP 口，不是 advisor-toggle 的监听口——advisor-toggle 本身也是这个 bridge 的客户端（它把评审正文当任务投进同一个 Via 页面）。所以「本地评审」只能指进程内直接调 `dsh-llm`，探活探的也是 `dsh-llm` 的可用性（provider/路由/凭据），不是端口。
 
 装法（已在本机 `desktop` profile 装好，`link:` 规格）：
 

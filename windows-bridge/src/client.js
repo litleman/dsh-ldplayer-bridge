@@ -74,12 +74,30 @@ export class BridgeClient {
     return this.request('GET', '/v1/clients');
   }
 
-  async createTask({ text = '', action = 'send', sessionId = 'chatgpt-main', timeoutSeconds = 180, clientId = null, meta = null }) {
+  async createTask({ text = '', action = 'send', sessionId = 'chatgpt-main', timeoutSeconds = 180, clientId = null, meta = null }, { timeoutMs } = {}) {
     const payload = { text, action, session_id: sessionId, timeout_seconds: timeoutSeconds };
     if (clientId) payload.client_id = clientId;
     if (meta) payload.meta = meta;
-    const res = await this.request('POST', '/v1/tasks', payload);
+    // 休眠时服务器会先唤醒页面（最长 2×wakeTimeoutSeconds），所以这里允许放宽超时。
+    const res = await this.request('POST', '/v1/tasks', payload, timeoutMs ? { timeoutMs } : {});
     return res.task;
+  }
+
+  /** 休眠状态（含 last_active_at / idle_seconds / last_error）。 */
+  sleepState() {
+    return this.request('GET', '/v1/sleep');
+  }
+
+  /** 手动休眠；有排队任务时服务器会拒绝（除非 force）。服务器要等心跳停摆来验证，最长 ~15s。 */
+  sleepNow({ reason = 'manual', force = false, timeoutMs = 60000 } = {}) {
+    return this.request('POST', '/v1/sleep', { reason, force }, { timeoutMs });
+  }
+
+  /** 手动唤醒；内部含一次 adb 自愈，最长 2×timeout_seconds。 */
+  wakeNow({ reason = 'manual', timeoutSeconds } = {}) {
+    const body = { reason };
+    if (timeoutSeconds) body.timeout_seconds = timeoutSeconds;
+    return this.request('POST', '/v1/wake', body, { timeoutMs: 240000 });
   }
 
   async getTask(taskId) {

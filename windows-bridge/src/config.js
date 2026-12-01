@@ -11,6 +11,23 @@ export const BRIDGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.u
 export const DEFAULT_CONFIG_PATH = path.join(BRIDGE_ROOT, 'config.json');
 export const STATE_DIR = path.join(BRIDGE_ROOT, '.state');
 
+/**
+ * 休眠（sleep）默认值。这些键与 limits 一样允许在 config.json 里覆盖。
+ * - idleMinutes：无任务空闲多少分钟后进入休眠（0 = 关闭自动休眠）
+ * - wakeTimeoutSeconds：唤醒后等待页面可交互的上限，超时走一次完整自愈再试
+ * - holdSeconds：休眠页挂起时的长轮询保持秒数（越短唤醒越快，越长越省电）
+ * - sleepUrl / wakeUrl：休眠页与唤醒目标页
+ */
+export const DEFAULT_SLEEP = {
+  enabled: true,
+  idleMinutes: 10,
+  wakeTimeoutSeconds: 90,
+  holdSeconds: 25,
+  wakeUrl: 'https://chatgpt.com/',
+  tickMs: 5000,
+  verifyMs: 12000
+};
+
 export const DEFAULT_LIMITS = {
   maxBodyBytes: 64 * 1024,
   maxTextChars: 20000,
@@ -38,7 +55,12 @@ export function defaultConfig() {
     stateFile: path.join(STATE_DIR, 'state.json'),
     logFile: path.join(STATE_DIR, 'bridge.log'),
     logging: { taskText: false },
-    limits: { ...DEFAULT_LIMITS }
+    limits: { ...DEFAULT_LIMITS },
+    sleep: { ...DEFAULT_SLEEP },
+    // 休眠状态落盘在这里（不是 memory）：进程重启后 sleeping / last_active_at 必须一致。
+    sleeping: false,
+    sleeping_since: null,
+    last_active_at: null
   };
 }
 
@@ -59,7 +81,8 @@ export function loadConfig({ configPath = DEFAULT_CONFIG_PATH, create = false } 
     ...defaultConfig(),
     ...raw,
     limits: { ...DEFAULT_LIMITS, ...(raw.limits || {}) },
-    logging: { taskText: false, ...(raw.logging || {}) }
+    logging: { taskText: false, ...(raw.logging || {}) },
+    sleep: { ...DEFAULT_SLEEP, ...(raw.sleep || {}) }
   };
 
   // Relative paths in the file resolve against the config file's directory.
@@ -103,4 +126,34 @@ export function saveConfig(config, configPath = config.configPath || DEFAULT_CON
 export function baseUrl(config) {
   const host = config.host === '::1' ? '[::1]' : config.host;
   return `http://${host}:${config.port}`;
+}
+
+/**
+ * 只把「运行时状态」写回 config.json（sleeping / sleeping_since / last_active_at），
+ * 绝不整份覆盖：saveConfig() 会写进解析后的绝对路径与合并后的 limits，
+ * 那样会把用户手写的相对路径和自定义 limits 冲掉。
+ * 读取的是磁盘上的原始 JSON，不是 loadConfig() 出来的合并结果。
+ */
+export async function patchConfigState(patch, configPath = DEFAULT_CONFIG_PATH) {
+  const fsmod = await import('node:fs/promises');
+  const file = path.resolve(configPath);
+  let raw = {};
+  try {
+    raw = JSON.parse(await fsmod.readFile(file, 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  for (const [key, value] of Object.entries(patch || {})) {
+    if (value === undefined) continue;
+    if (value && typeof value === 'object' && !Array.isArray(value) && raw[key] && typeof raw[key] === 'object') {
+      raw[key] = { ...raw[key], ...value };
+    } else {
+      raw[key] = value;
+    }
+  }
+  const tmp = `${file}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
+  fsmod.mkdir(path.dirname(file), { recursive: true });
+  await fsmod.writeFile(tmp, `${JSON.stringify(raw, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  await fsmod.rename(tmp, file);
+  return file;
 }

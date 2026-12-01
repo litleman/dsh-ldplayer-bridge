@@ -14,10 +14,14 @@
 
 | 工具 | 作用 | 返回 |
 |------|------|------|
-| `gpt_bridge_status` | Bridge 是否在线、队列计数、Via 心跳 / ready / 页面、adb reverse 映射 | 多行中文状态摘要（`ok` = Bridge 在线且有新鲜心跳） |
-| `gpt_send_message` | 建任务 → 等 Via 领取 → 等 ChatGPT 回复；`wait:false` 时立即返回 `task_id` | `ok / task_id / state / reply / error / elapsed_ms` |
+| `gpt_bridge_status` | Bridge 是否在线、**是否休眠**、队列计数、Via 心跳 / ready / 页面、adb reverse 映射 | 多行中文状态摘要（`ok` = Bridge 在线 且（有新鲜心跳 或 正在休眠）） |
+| `gpt_send_message` | 先做三级体检（服务端 / reverse / 页面）→（休眠则自动唤醒）→ 建任务 → 等 Via 领取 → 等 ChatGPT 回复；`wait:false` 时立即返回 `task_id` | `ok / task_id / state / reply / error / elapsed_ms` |
+| `gpt_new_chat` | 新建空白会话（上下文满了先用它） | 同 `gpt_send_message` |
 | `gpt_wait_reply` | 等一个已存在的 `task_id` 完成并取回正文 | 同上 |
 | `gpt_install_userscript` | 用 adb 补 reverse → 在 Via 打开安装地址 → 按 1920×1080 坐标走「菜单 → 设置 → 脚本 → 更新 → 确认」→ 用心跳里的 `script_version` 校验是否真升到服务端版本 | `ok / url / served_version / installed_versions / summary` |
+| `gpt_sleep` | 立刻休眠：停页面轮询/心跳、Via 切到空白页，保留 reverse 与进程，不碰 cookie；`force` 可忽略排队任务 | `ok / sleeping / summary` |
+| `gpt_wake` | 手动唤醒：等 chatgpt.com 可交互（有输入框、已登录、心跳新鲜），超时走一次 adb 自愈 | `ok / sleeping / summary` |
+| `advisor_ask` / `advisor_plan` / `advisor_review` | 统一顾问入口（`actual_backend: inproc\|ldplayer`，降级必写原因；与 advisor-toggle 冲突时自动改名 `advisor_unified_*`） | `ok / verdict / reply / error / actual_backend / requested_backend / degrade_note / summary` |
 
 失败不抛异常，而是 `ok:false` + 中文 `error`，模型可以据此决定是否先用 `gpt_bridge_status` 排查。
 

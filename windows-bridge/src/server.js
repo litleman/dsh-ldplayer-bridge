@@ -13,6 +13,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { TaskStore } from './store.js';
+import { SleepController } from './sleep.js';
 import { HttpError, PROTOCOL, SERVER_NAME, SERVER_VERSION, clampInt, isLoopback, nowIso, readJsonBody, sendJson, tokenMatches } from './util.js';
 
 const TASK_ID_RE = /^req-\d{6,}$/;
@@ -27,6 +28,10 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
     logger
   });
   await store.load();
+
+  // 休眠控制器跑在 Bridge 进程里（用户关掉 DSH 也照常计时），状态落盘到 config.json。
+  const sleep = new SleepController({ config, store, log: (level, event, data) => store.log(level, event, data) });
+  sleep.start();
 
   const lastPollByClient = new Map();
   const startedAt = nowIso();
@@ -75,7 +80,9 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
         server: SERVER_NAME,
         version: SERVER_VERSION,
         server_time: nowIso(),
-        uptime_seconds: Math.round((Date.now() - Date.parse(startedAt)) / 1000)
+        uptime_seconds: Math.round((Date.now() - Date.parse(startedAt)) / 1000),
+        // 休眠时 Bridge 仍然在线：health 必须继续 200，不能因为页面睡下就报"不在线"。
+        sleeping: sleep.sleeping
       });
     }
 
@@ -129,6 +136,44 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
       return sendJson(res, 200, { ok: true, saved_to: reportPath });
     }
 
+    // ---- 休眠页：ChatGPT 标签页导航到这里，页面脚本的轮询定时器随之停止 ----
+    // 这是一个近乎空白的页面，只保留一个 25s 的长轮询等唤醒信号；不碰 cookie，
+    // 也不 force-stop mark.via，所以登录态原样保留。
+    if (req.method === 'GET' && segments[0] === 'sleep' && segments.length === 2) {
+      if (!tokenMatches(segments[1] || '', config.token)) {
+        throw new HttpError(401, 'unauthorized', '休眠页链接的 token 不匹配。');
+      }
+      return sendHtml(res, sleepPageHtml());
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/sleep') {
+      requireToken(req);
+      return sendJson(res, 200, { ok: true, status: 'ok', ...sleep.summary() });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/sleep/wait') {
+      requireToken(req);
+      const hold = clampInt(url.searchParams.get('hold'), 1, 60, null);
+      const payload = await sleep.hold(hold || undefined);
+      return sendJson(res, 200, payload);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/sleep') {
+      requireToken(req);
+      const body = await readJsonBody(req, limits.maxBodyBytes);
+      const reason = typeof body.reason === 'string' && body.reason ? body.reason.slice(0, 120) : 'manual';
+      const result = await sleep.beginSleep(reason, { force: body.force === true });
+      return sendJson(res, 200, result);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/wake') {
+      requireToken(req);
+      const body = await readJsonBody(req, limits.maxBodyBytes);
+      const reason = typeof body.reason === 'string' && body.reason ? body.reason.slice(0, 120) : 'manual';
+      const result = await sleep.wake({ reason, timeoutSeconds: body.timeout_seconds });
+      return sendJson(res, 200, result);
+    }
+
     // ---- Via side ----
     if (req.method === 'GET' && url.pathname === '/v1/tasks/next') {
       requireToken(req);
@@ -146,9 +191,27 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
         ready: param('ready'),
         generating: param('generating'),
         script_version: param('v') || null,
+        // 构建标识：可选。旧版脚本不带这个参数时必须保持 null（而不是变成心跳，
+        // 否则会把 ready/generating 重置掉），所以只在真的传了值时才填。
+        build: param('build') || null,
         error: param('err') || null
       };
+      // 休眠中：让页面导航到休眠页（脚本收到后清掉轮询定时器）。
+      // 宽限期后的心跳视为"页面自己醒来了"，直接恢复成醒着并按正常流程领任务。
+      if (sleep.sleeping) {
+        const decision = await sleep.onSleepingHeartbeat(clientId, heartbeat);
+        if (decision !== 'cleared') {
+          return sendJson(res, 200, {
+            task: null,
+            action: 'sleep',
+            sleep_url: sleep.sleepUrl(),
+            since: sleep.sleepingSince,
+            note: 'Bridge 在休眠：脚本应 location.replace(sleep_url) 并停止轮询定时器。'
+          });
+        }
+      }
       const result = store.leaseNext(clientId, heartbeat);
+      if (result && result.task) sleep.touch('task_leased');
       return sendJson(res, 200, result);
     }
 
@@ -171,6 +234,7 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
         completed: body.completed !== false
       });
       if (outcome.error) throw new HttpError(outcome.error.status, outcome.error.code, outcome.error.message, outcome.error.extra);
+      sleep.touch('task_result');
       return sendJson(res, 200, { ok: true, duplicate: Boolean(outcome.duplicate), task: outcome.task });
     }
 
@@ -178,6 +242,9 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
     if (req.method === 'POST' && url.pathname === '/v1/tasks') {
       requireToken(req);
       const body = await readJsonBody(req, limits.maxBodyBytes);
+      // 探活先行：睡着就先唤醒；唤醒失败直接 503 并附带每一步的结果，不静默排队。
+      await sleep.ensureAwake('task_created');
+      sleep.touch('task_created');
       const created = store.createTask({
         text: body.text,
         action: body.action,
@@ -231,6 +298,8 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
       server_time: nowIso(),
       uptime_seconds: Math.round((Date.now() - Date.parse(startedAt)) / 1000),
       listen: `${config.host}:${config.port}`,
+      sleeping: sleep.sleeping,
+      sleep: sleep.summary(),
       tasks: stats,
       clients: clients.map((c) => ({
         client_id: c.client_id,
@@ -239,10 +308,40 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
         ready: c.ready ?? null,
         generating: c.generating ?? null,
         script_version: c.script_version || null,
+        build: c.build || null,
         lease_count: c.lease_count || 0,
         last_error: c.last_error || null
       }))
     };
+  }
+
+  /** 休眠页：近乎空白，只有一个长轮询等唤醒；唤醒后原地导航回 wakeUrl。 */
+  function sleepPageHtml() {
+    const hold = clampInt(sleep.cfg.holdSeconds, 1, 60, 25);
+    return `<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>休眠中</title>
+<style>html,body{margin:0;padding:0;height:100%;background:#ffffff}</style>
+</head><body>
+<script>
+(function () {
+  var token = ${JSON.stringify(config.token)};
+  var hold = ${hold};
+  var wakeUrl = ${JSON.stringify(sleep.wakeUrl)};
+  document.title = '休眠中';
+  function back(url) { document.title = '唤醒中'; location.replace(url || wakeUrl); }
+  function tick() {
+    var ctl = new AbortController();
+    var timer = setTimeout(function () { ctl.abort(); }, (hold + 8) * 1000);
+    fetch('/v1/sleep/wait?hold=' + hold, { cache: 'no-store', headers: { 'X-DSH-Token': token }, signal: ctl.signal })
+      .then(function (r) { clearTimeout(timer); return r.json(); })
+      .then(function (j) { if (j && j.wake) { back(j.url); return; } setTimeout(tick, 500); })
+      .catch(function () { clearTimeout(timer); setTimeout(tick, 3000); });
+  }
+  tick();
+})();
+</script>
+</body></html>`;
   }
 
   function requireToken(req) {
@@ -251,7 +350,6 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
       throw new HttpError(401, 'unauthorized', 'X-DSH-Token 缺失或不匹配。');
     }
   }
-
   function throttlePoll(clientId) {
     const now = Date.now();
     const prev = lastPollByClient.get(clientId) || 0;
@@ -268,6 +366,7 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
   return {
     server,
     store,
+    sleep,
     startedAt,
     listen() {
       return new Promise((resolve, reject) => {
@@ -281,6 +380,7 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
     },
     async close() {
       clearInterval(sweeper);
+      sleep.stop();
       await new Promise((resolve) => server.close(() => resolve()));
       await store.flush();
     },
@@ -290,6 +390,15 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
 
 function assertTaskId(taskId) {
   if (!TASK_ID_RE.test(taskId)) throw new HttpError(400, 'invalid_task_id', `任务 ID 格式无效：${taskId}`);
+}
+
+function sendHtml(res, html) {
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(html)
+  });
+  res.end(html);
 }
 
 export function statePathsFor(config, overrides = {}) {

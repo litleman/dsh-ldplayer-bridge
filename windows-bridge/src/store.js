@@ -420,7 +420,8 @@ export class TaskStore {
       lease_count: 0,
       last_error: null,
       page: null,
-      script_version: null
+      script_version: null,
+      build: null
     };
     client.last_seen_at = now;
     client.last_poll_at = now;
@@ -430,6 +431,7 @@ export class TaskStore {
       client.generating = heartbeat.generating === true || heartbeat.generating === '1' || heartbeat.generating === 'true';
     }
     if (heartbeat.script_version) client.script_version = String(heartbeat.script_version).slice(0, 32);
+    if (heartbeat.build) client.build = String(heartbeat.build).slice(0, 32);
     if (heartbeat.error) client.last_error = String(heartbeat.error).slice(0, 500);
     this.clients.set(clientId, client);
     this.scheduleSave();
