@@ -25,6 +25,8 @@
 
 进程重启后状态一致：`sleeping` 直接从 `config.json` 读回，空闲计时用 `last_active_at` 继续累计（实测服务重启后 `sleeping` 仍是 `true`，`idle` 接着涨）。
 
+`config.json` 不存在时（fresh clone、还没 `init`）**不会落盘、也不会凭空创建这个文件**，只在日志里记一条 `sleep_persist_skipped_config_missing`，内存状态照常工作；这样克隆下来的目录不会被运行时状态污染。
+
 ## 3. 状态机
 
 ```

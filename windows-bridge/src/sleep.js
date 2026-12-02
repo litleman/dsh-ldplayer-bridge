@@ -365,10 +365,17 @@ export class SleepController {
     if (!force && now - this.lastPersistAt < PERSIST_MIN_GAP_MS) return;
     this.lastPersistAt = now;
     try {
-      await patchConfigState(
+      const saved = await patchConfigState(
         { sleeping: this.sleeping, sleeping_since: this.sleepingSince, last_active_at: this.lastActiveAt },
         this.config.configPath
       );
+      if (saved && saved.ok === false && saved.reason === 'config-missing') {
+        // fresh clone / 未初始化：没有 config.json 就不落盘，也不反复刷日志。
+        if (!this.persistSkipLogged) {
+          this.persistSkipLogged = true;
+          this.log('info', 'sleep_persist_skipped_config_missing', { path: saved.path });
+        }
+      }
     } catch (err) {
       // 落盘失败不能把 Bridge 打挂：记日志，内存状态继续用，下次再写。
       this.log('warn', 'sleep_persist_failed', { error: String(err && err.message ? err.message : err) });

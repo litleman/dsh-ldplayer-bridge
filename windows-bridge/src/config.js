@@ -133,6 +133,10 @@ export function baseUrl(config) {
  * 绝不整份覆盖：saveConfig() 会写进解析后的绝对路径与合并后的 limits，
  * 那样会把用户手写的相对路径和自定义 limits 冲掉。
  * 读取的是磁盘上的原始 JSON，不是 loadConfig() 出来的合并结果。
+ *
+ * 配置文件不存在时不创建：config.json 属于用户配置（含 token），
+ * 运行时状态不该让一个 fresh clone 凭空多出"看着像配置、其实没有 token"的文件。
+ * 返回 { ok, path, reason? }：ok:false + reason:'config-missing' 表示跳过落盘，不是错误。
  */
 export async function patchConfigState(patch, configPath = DEFAULT_CONFIG_PATH) {
   const fsmod = await import('node:fs/promises');
@@ -141,7 +145,8 @@ export async function patchConfigState(patch, configPath = DEFAULT_CONFIG_PATH) 
   try {
     raw = JSON.parse(await fsmod.readFile(file, 'utf8'));
   } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
+    if (err.code === 'ENOENT') return { ok: false, reason: 'config-missing', path: file };
+    throw err;
   }
   for (const [key, value] of Object.entries(patch || {})) {
     if (value === undefined) continue;
@@ -155,5 +160,5 @@ export async function patchConfigState(patch, configPath = DEFAULT_CONFIG_PATH) 
   fsmod.mkdir(path.dirname(file), { recursive: true });
   await fsmod.writeFile(tmp, `${JSON.stringify(raw, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
   await fsmod.rename(tmp, file);
-  return file;
+  return { ok: true, path: file };
 }
