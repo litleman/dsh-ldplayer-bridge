@@ -1,4 +1,7 @@
-# advisor-toggle（顾问开关）
+# advisor-toggle
+
+<!-- v11.2 真机验证：edit 绝对路径放行 -->
+（顾问开关）
 
 输入框左侧一个开关。打开后，本会话的「方案」和「交付」都要先发给雷电模拟器里的 ChatGPT 顾问评审，拿到 `VERDICT: GO` 才能继续；`HOLD` 表示资料不足，`NO-GO` 表示方案有明确缺陷。关着的时候插件完全静默。
 
@@ -23,6 +26,8 @@
 两个工具都通过 Bridge（`http://127.0.0.1:18765`，头 `X-DSH-Token`）创建任务并轮询结果，默认等 600 秒。
 
 ## 声明本批能改哪里（v11.1 模型 A）
+
+> v11.3 起还多了一条「软门禁」语义：审核不通过只撤销交付资格、保留修正资格；shell 只做形态策略不是隔离；另有只读工具 `advisor_ask`。详见 [`docs/v11.3-soft-gate.md`](docs/v11.3-soft-gate.md)。
 
 `advisor_plan` 多两个可选参数，**不声明就不给**：
 
@@ -223,7 +228,7 @@ plugin_manager set_bundle target=advisor-toggle enabled=true
 
 ## 自检（怎么判断它做得好不好）
 
-完整矩阵（每条：触发方式 / 预期 / 本次实测结果 / 证据位置）在 [docs/test-matrix.md](docs/test-matrix.md)。自动化 53 条，真机 9 条，另有 4 条明确标为「未覆盖」。矩阵里的关键结论：
+完整矩阵（每条：触发方式 / 预期 / 本次实测结果 / 证据位置）在 [docs/test-matrix.md](docs/test-matrix.md)。自动化条数以 `npm test` 实测为准（2026-11-30 收口：**244 条，全部通过、0 skip**），真机 9 条。矩阵里的关键结论：
 
 - 门禁开着、没有 GO 时，`pwsh`/`write`/`edit`/`plugin_manager`/`decompress` 都在运行期被拒（不是只有单测）。
 - 授权是一批活：过期、超额、版本不可信都会失效，且失效理由会写进拒绝回执。
@@ -233,16 +238,23 @@ plugin_manager set_bundle target=advisor-toggle enabled=true
 
 ```powershell
 cd <插件目录>
-node --test test/*.mjs        # 纯函数、门禁、三态阶段/收尾许可、写入日志、指纹排除、客户端契约、审计工具、P0、脱敏注入，124 条
+node --test test/*.test.mjs    # 纯函数、门禁、三态阶段/收尾许可、写入日志、指纹排除、客户端契约、审计工具、P0、脱敏注入（2026-11-30：244 条，全部通过、0 skip）
 node scripts/verify-restart.mjs --base http://127.0.0.1:56051   # 重启后端点自检，写 docs/anomaly-report.txt
 ```
 
 验收文档（改门禁/授权/脱敏前先读）：
 
+> **当前未完成**：R4（授权是否只能被发起它的会话消费）还没跑过，步骤见 `docs/r4-runbook.md`，需另开一个会话。
+> 原来的 R3（关→开是否保留授权）已放弃验证，边界与理由见 `docs/known-limitations.md`。
+> 在跑完之前，不要在任何地方写「授权隔离已验证」。
+
 - `docs/threat-model.md` —— 对手模型、信任边界、15 条缓解对应代码、7 条残余风险、风险接受记录。
 - `docs/write-surface.md` —— 这个插件到底会写哪几个文件（4 处），以及改写入面必须同步什么。
-- `docs/test-matrix.md` —— 39 条测试矩阵（30 条自动化 + 9 条真机），含仍未覆盖的诚实标注。
+- `docs/test-matrix.md` —— 测试矩阵（自动化 + 真机两类，含仍未覆盖的诚实标注）；条数会漂，以 `npm test` 实测为准。
 - `docs/anomaly-report.txt` —— 最近一次 `verify-restart.mjs` 的原始输出。
+- `docs/delivery-status.md` —— 当前交付状态：文件指纹、实测到的测试数、以及**明确未验证**的项（别把未跑的当通过）。
+- `docs/known-limitations.md` —— keep-grant 未验证的边界、R3 取证仪式为何删除、以及其它未验证项。
+- `docs/r4-runbook.md` —— R4（授权只能被发起它的会话消费）的六种用例手册；**需要第二个会话**。
 
 对抗评审（真的让 GPT 当审核方）：
 
@@ -270,3 +282,32 @@ node tools/audit.mjs --round 3 --timeout 900         # 真发
 - 工具是否注册：Host `Tool` inspect 的 `listTools` 里应有 `advisor_plan` / `advisor_review`。
 - 桥是否通：`gpt_bridge_status`，或 `GET http://127.0.0.1:18765/v1/health`（带 `X-DSH-Token`）。
 - 状态：`GET /api/advisor-toggle/state?session=<会话id>` 返回 `enabled / grant / reviewVersion / degraded / deniedStreak / lastError`。
+
+## v12（2026-11-24）：门禁只做提醒，不再拦截
+
+用户裁决：`paused` 冻结写工具会把「计划—执行—审核—修正」的正常循环锁死，这是设计错误。
+
+- `tools/pre-execute` 不再返回 `deny`：任何非只读工具都会继续执行；判定结果写入 `advisor:advisory` 日志与 `/state.advisory`，仅作追溯。
+- `advisor_review` 回 HOLD/NO-GO 时不再 `paused`、不再撤销执行许可：进入 `revising` 继续改，改完再评审。
+- 交付条件只有一个：**交付前必须有一次 review GO**（提醒由 `agent/pre-step` 负责，不是封锁）。
+- 工具级授权（`allowedPaths` / `allow_shell` / shell 形式策略 / 工具快照）保留为**诊断与记录**用途，但不再据此阻止执行。
+
+> ⚠️ 与现状的偏差：v13/v19 之后**授权类失败重新变成硬拒绝**（`path-not-allowed`/`outside`/`shell-not-declared` 等仍会 `deny`），只有 `path-not-allowed / none-declared` 走 advisory。以代码为准，本节描述的是 v12 当时的行为。
+
+## 裁决格式与执行授权的耦合（2026-11-27）
+
+`parseVerdict()`（`index.js:561-573`）只看回复前 600 字符、前 8 行，**第一个命中的 `VERDICT:` 即返回**，正文里的第二个 `VERDICT` 不会再覆盖它。这个设计是为了防注入（对抗评审 HIGH-06），代价是：
+
+- 顾问如果在第 1 行写 `VERDICT: HOLD`、正文却写「本轮授权范围批准：只执行一次 npm test，`allow_shell=true` 仅限这一次」，
+  那么系统解析到的是 `HOLD` ⇒ **不新建授权** ⇒ 沿用上一张 `allowShell=false` 的 grant
+  ⇒ 命令被 `shell-not-declared` 拒绝。**正文里的批准在机制上等于没发生**，只能再问一轮。
+- 2026-11-27 真机事故就是这么发生的（一次 `npm test` 白等了两轮往返）。
+
+处置：把格式要求写进评审提示词（`index.js:698-703`，四条强制规则）——
+
+1. 第 1 行只写裁决词，不得有其它文字；
+2. 要批准任何执行，裁决必须是 `GO`，且把「授权范围 / 一次性 / 限制」写在正文第 2 行之后；
+3. `HOLD` / `NO-GO` 里不得出现「已批准 / 允许执行 / 本轮授权」字样（写了也不生效）；
+4. 保留 HOLD/NO-GO 的语义解释。
+
+回归测试：`test/prompt-format.test.mjs`（4 条）——新句式在位、`HOLD 表示不新建授权` 在位、旧句式 `请在第一行给出机读结论` 已移除、`parseVerdict` 仍只扫前 8 行且首个命中即返回。

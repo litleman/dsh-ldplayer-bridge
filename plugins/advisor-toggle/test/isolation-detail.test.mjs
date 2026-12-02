@@ -43,7 +43,9 @@ test('审计源码里没有副作用调用（不调 gateDecision、不消费额�
   assert.equal(/state\.paused\s*=/.test(body), false, 'auditIsolation 不许改 paused')
 })
 
-test('detail 允许参数从路由透传，且默认关闭', () => {
-  assert.ok(source.includes("const detail = q.get('detail') === '1'"), '路由必须按 ?detail=1 开关')
-  assert.ok(source.includes('await auditIsolation(stateName, scopeName, detail)'), '路由必须把 detail 透传下去')
+test('detail 允许参数从路由透传，且默认关闭', async () => {
+  // 路由在 S1 搬到了 routes.js：透传断言要读那个文件。
+  const routeSource = await readFile(join(ROOT, 'routes.js'), 'utf8')
+  assert.ok(routeSource.includes("const detail = q.get('detail') === '1'"), '路由必须按 ?detail=1 开关')
+  assert.ok(routeSource.includes('await auditIsolation(stateName, scopeName, detail)'), '路由必须把 detail 透传下去')
 })

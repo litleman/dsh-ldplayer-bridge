@@ -31,7 +31,7 @@ test('真实契约：只有 definitions(scope) 也能取到可信快照，并透
   assert.deepEqual(seen, [agent], '必须把 exec.agent 透传给 definitions')
 
   // 真实契约下必须签得出授权（修复前这里必然抛 no-tools-service）
-  const state = { toolSnapshotDigest: snap.digest, toolSnapshotTrusted: true, planDigest: '' }
+  const state = { toolSnapshotDigest: snap.digest, toolSnapshotTrusted: true, planPaths: [], planDigest: '' }
   const grant = makeGrant({ state, version: 'a'.repeat(64), planId: 'plan-contract', round: 1 })
   assert.equal(grant.planId, 'plan-contract')
   assert.equal(grant.toolSnapshotDigest, snap.digest)
@@ -73,7 +73,7 @@ test('两种方法都没有：判为不可信，授权签不出来', async () =>
   )
   // 摘要是空串时同样直接拒绝
   assert.throws(
-    () => makeGrant({ state: { toolSnapshotDigest: '', toolSnapshotTrusted: true }, version: 'v'.repeat(64), planId: 'p', round: 1 }),
+    () => makeGrant({ state: { toolSnapshotDigest: '', toolSnapshotTrusted: true, planPaths: [] }, version: 'v'.repeat(64), planId: 'p', round: 1 }),
     /toolSnapshotDigest 不能为空/,
   )
 })

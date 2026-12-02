@@ -17,6 +17,13 @@ const indexCode = index
   .split('\n')
   .filter((line) => !line.trim().startsWith('//'))
   .join('\n')
+// S1 之后 /state 的组装搬到了 routes.js：写面断言要连它一起看。
+const routes = await readFile(join(ROOT, 'routes.js'), 'utf8')
+const routesCode = routes
+  .split('\n')
+  .filter((line) => !line.trim().startsWith('//'))
+  .join('\n')
+const hostCode = `${indexCode}\n${routesCode}`
 
 test('Host 半不存在收尾写面的任何可执行符号', () => {
   const forbidden = [
@@ -48,7 +55,7 @@ test('Host 半不再删除文件（写后复核失败也不 unlink）', () => {
 
 test('/state 不再暴露 finalize 许可，改为动态 writeSurface', () => {
   assert.equal(indexCode.includes('finalize: state.finalizePermit'), false)
-  assert.ok(/writeSurface: await writeSurface\(/.test(indexCode), '/state 必须用动态写面画像（按当前 phase/paused 计算）')
+  assert.ok(/writeSurface: await writeSurface\(/.test(hostCode), '/state 必须用动态写面画像（按当前 phase/paused 计算）')
 })
 
 test('收尾阶段是纯只读（finalizePermit 与写许可状态已移除）', () => {

@@ -1,4 +1,4 @@
-// v11 许可语义：paused 是独立布尔、收尾阶段纯只读、累计额度/总期限/续期上限、写入日志。
+﻿// v11 许可语义：paused 是独立布尔、收尾阶段纯只读、累计额度/总期限/续期上限、写入日志。
 // 跑法: node --test test/permit.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -15,7 +15,7 @@ function permitState(overrides = {}) {
     phase: 'executing',
     activePlanId: 'plan-1',
     toolSnapshotDigest: 'snap-1',
-    toolSnapshotTrusted: true,
+    toolSnapshotTrusted: true, planPaths: [],
     journal: [],
     grant: {
       id: 'b1',
@@ -47,7 +47,7 @@ test('M1：paused 是独立布尔，优先于阶段判定，且说明"这不是�
   assert.equal(d.allow, false)
   assert.equal(d.reason, 'paused')
   assert.match(d.message, /重新 advisor_plan/)
-  assert.match(d.message, /不要重试/)
+  assert.match(d.message, /交付前仍需一次 advisor_review 的 GO/)
 })
 
 test('M1：paused 时只读工具仍然放行（不能把人锁死到连读都读不了）', () => {
@@ -98,7 +98,7 @@ test('M3：写入日志记 planId / 工具 / 路径，并能被 plan 核对', ()
 })
 
 test('makeGrant：累计层字段齐全，且拒收不可信快照', () => {
-  const state = { toolSnapshotDigest: 'snap-1', toolSnapshotTrusted: true, planDigest: '' }
+  const state = { toolSnapshotDigest: 'snap-1', toolSnapshotTrusted: true, planPaths: [], planDigest: '' }
   const g = makeGrant({ state, version: 'v1', planId: 'plan-1', round: 1 })
   assert.equal(g.planId, 'plan-1')
   assert.equal(g.totalUsed, 0)
@@ -106,7 +106,7 @@ test('makeGrant：累计层字段齐全，且拒收不可信快照', () => {
   assert.equal(g.maxRenewals, Number(DEFAULTS.maxRenewals))
   assert.ok(g.totalDeadline > g.at)
   assert.throws(
-    () => makeGrant({ state: { toolSnapshotDigest: 'snap-1', toolSnapshotTrusted: false }, version: 'v1', planId: 'p', round: 1 }),
+    () => makeGrant({ state: { toolSnapshotDigest: 'snap-1', toolSnapshotTrusted: false, planPaths: [] }, version: 'v1', planId: 'p', round: 1 }),
     /工具快照不可信/,
   )
 })

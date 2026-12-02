@@ -61,13 +61,18 @@
 
 ## 五、只跑在真机/真宿主上的（非自动化）
 
-| # | 场景 | 怎么做 | 2026-11-19 结果 |
+| # | 场景 | 怎么做 | 结果 |
 | --- | --- | --- | --- |
 | M1 | 端点自检 9 项 | `node scripts/verify-restart.mjs --base http://127.0.0.1:56051` | PASS（`docs/anomaly-report.txt`） |
 | M2 | 门禁真实生效 | 开开关后调 `write` | 拒绝，回执含版本与两条出路 |
 | M3 | 长按应急解除 | 真机长按胶囊 3 秒 | 解除，日志 `host:override by=user challenge=…` |
 | M4 | 分发副本可装 | 干净目录 `install_bundle` + 重载 | 胶囊出现；未配 workspace 时提示配置异常 |
 | M5 | 跨实例卸载 | 装两个副本，卸载其中一个 | 另一个仍可用（对应 T10 的真机版） |
+| M6 | 授权只能被发起会话消费（R4） | 见 `docs/r4-runbook.md`，需第二个会话 | **未跑** |
+| M7 | 关→开后授权原样恢复 | 已放弃验证，边界见 `docs/known-limitations.md` | **未验证（已声明限制）** |
+
+结构层面已经能自动守住的：会话检查必须排在路径检查之前、失败关闭的三条件、旧原因词退役——
+见 `test/session-check-order.test.mjs`（4 条，不需要 grant）。
 
 ## 六、明示未覆盖（不假装做到）
 

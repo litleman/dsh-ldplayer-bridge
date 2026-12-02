@@ -123,13 +123,19 @@ test('取不到目标路径 → no-target', () => {
   assert.equal(d.why, 'no-target')
 })
 
-test('pwsh 未声明 allowShell → shell-not-declared；声明后放行', () => {
-  const denied = evaluateDecision(state(), 'pwsh', 'v1', Date.now(), { trusted: true, params: { command: 'node --test' } })
+test('pwsh 未声明 allowShell → shell-not-declared；声明后放行（目标须在计划内）', async () => {
+  const denied = evaluateDecision(state(), 'pwsh', 'v1', Date.now(), {
+    trusted: true,
+    params: { command: `node --test "${join(WS, 'plugins', 'advisor-toggle', 'x.test.mjs')}"` },
+  })
   assert.equal(denied.allow, false)
   assert.equal(denied.reason, 'shell-not-declared')
+  // v17 之后 node --test 还会校验目标真实路径，所以先造一个真实文件。
+  const target = join(WS, 'plugins', 'advisor-toggle', 'x.test.mjs')
+  await writeFile(target, '// fixture\n')
   const allowed = evaluateDecision(state({ grant: grant({ allowShell: true }) }), 'pwsh', 'v1', Date.now(), {
     trusted: true,
-    params: { command: 'node --test' },
+    params: { command: `node --test "${target}"` },
   })
   assert.equal(allowed.allow, true, JSON.stringify(allowed))
 })

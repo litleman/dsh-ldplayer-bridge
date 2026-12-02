@@ -11,13 +11,16 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, readFile, readdir, rm, writeFile, appendFile, realpath } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { existsSync, realpathSync, readFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve, sep, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const run = promisify(execFile)
 import { bridgeConfig, resolveConfig, resolveHome } from './config.js'
+import { registerRoutes as buildRouteSpec } from './routes.js'
+import { makeRules } from './rules.js'
+import { makeTools } from './tools.js'
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 // 日志必须写在工作区之外：写在插件目录里会让 git 工作树每写一行就变一次，
@@ -25,6 +28,12 @@ const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 // 位置由 DSH_HOME 推导（见 resolveHome）；拿不到或建不出目录也不能让 apply 失败。
 const LOG_DIR = resolveHome(process.env).logDir
 const BOOT_LOG = join(LOG_DIR, 'advisor-toggle.log')
+// R3 取证：授权快照只追加、不清空。每轮一条 runId，便于只统计本轮。
+const GRANT_SNAPSHOT_LOG = join(LOG_DIR, 'advisor-grant-snapshots.jsonl')
+// v17：实例身份。插件加载时生成一次，进程内不可变，**不来自任何请求参数**。
+// 授权时把它钉进 grant，/state 同时暴露两边；测试脚本只认「当前实例 id === grant 里的 id」，
+// 而跨实例冒充做不到：对方的 /state 只会返回它自己的 id，请求参数也改不了这个值。
+const INSTANCE_ID = randomBytes(8).toString('hex')
 
 // 默认值里不允许出现机器绝对路径：这个包是公开分发物（见 cordis.patch.yml 的注释）。
 // workspace 为空 = 未配置态，undefined 的解析顺序是 config.workspace → DSH_WORKSPACE → 未配置。
@@ -218,6 +227,14 @@ function stateOf(sessionId) {
       // 两者都在 advisor_plan 调用时被覆盖，plan GO 时写进 permit。
       planPaths: [],
       planShell: false,
+      // 授权一致性计数（v14）：只在实际创建/替换/撤销 grant 时 +1。
+      // 用于「开关重开时保留授权」的并发校验；原地续期/计费不 bump，由字段快照比较兜住。
+      authEpoch: 0,
+    reviewVerdict: '',
+    reviewIssues: [],
+    askCount: 0,
+    revokedReason: '',
+    pathDenials: 0,
       updatedAt: Date.now(),
     })
   }
@@ -254,6 +271,92 @@ async function log(line) {
     await appendFile(BOOT_LOG, `${new Date().toISOString()} ${line}\n`, 'utf8')
   } catch {
     /* 日志写不了不影响主流程 */
+  }
+}
+
+// R3 观测：把一份授权状态原样落盘，供「关闭→重开是否保留授权」逐字段比对。
+// 轮次状态（runId / 失败计数）挂在 grant 对象上 ⇒ 天然按会话隔离，互不清零、互不覆盖；
+// 只读、只追加；异常一律吞掉并计入该轮，绝不影响 allow/deny 与状态机。
+function ensureSnapshotRun(grant) {
+  if (!grant) return null
+  if (!grant.r3 || typeof grant.r3 !== 'object') {
+    grant.r3 = { runId: randomBytes(16).toString('hex'), failures: 0 }
+  }
+  return grant.r3
+}
+
+async function snapshotGrant(state, point, extra = {}) {
+  // 只有举证起点（grant-created）允许初始化轮次身份；
+  // restored / refused 只读既有 r3，缺失就是 no-run-id 失败，绝不补造新 runId。
+  const r3 = extra.r3 || (state.grant && state.grant.r3) ||
+    (point === 'grant-created' && state.grant ? ensureSnapshotRun(state.grant) : null)
+  try {
+    const g = state.grant
+    const permit = g
+      ? {
+          id: String(g.id || ''),
+          planId: String(g.planId || ''),
+          used: Number(g.used),
+          maxOps: Number(g.maxOps),
+          totalUsed: Number(g.totalUsed),
+          totalOpsLimit: Number(g.totalOpsLimit),
+          renewalCount: Number(g.renewalCount),
+          maxRenewals: Number(g.maxRenewals),
+          expiresAt: Number(g.expiresAt),
+          totalDeadline: Number(g.totalDeadline),
+        }
+      : null
+    const rec = {
+      at: new Date().toISOString(),
+      runId: r3 ? String(r3.runId || '') : 'orphan-run',
+      point,
+      batch: g ? String(g.id || '') : null,
+      phase: state.phase,
+      enabled: Boolean(state.enabled),
+      authEpoch: Number(state.authEpoch || 0),
+      stateVersion: Number(state.stateVersion || 0),
+      generation: Number(state.generation || 0),
+      activePlanId: String(state.activePlanId || ''),
+      allowedPaths: Array.isArray(g && g.allowedPaths) ? [...g.allowedPaths] : normalizeAllowedPaths(state.planPaths),
+      permitAllowedPaths: Array.isArray(g && g.allowedPaths) ? [...g.allowedPaths] : [],
+      planDeclaredPaths: normalizeAllowedPaths(state.planPaths),
+      allowShell: g ? Boolean(g.allowShell) : Boolean(state.planShell),
+      instanceId: String(INSTANCE_ID || ''),
+      grantInstanceId: g ? String(g.instanceId || '') : '',
+      grantSessionId: g ? String(g.sessionId || '') : '',
+      permit,
+      why: extra.why || '',
+      failures: r3 ? Number(r3.failures || 0) : -1,
+      invalid: [],
+    }
+    const bad = rec.invalid
+    if (!r3 || !r3.runId) bad.push('no-run-id')
+    if (!r3 || Number(r3.failures || 0) !== 0) bad.push('snapshot-failures')
+    if (!INSTANCE_ID) bad.push('instance-id-empty')
+    if (point !== 'refused') {
+      if (!g) bad.push('no-grant')
+      if (!(g && g.instanceId)) bad.push('grant-instance-empty')
+      if (String(INSTANCE_ID || '') !== String(g ? g.instanceId || '' : '')) bad.push('instance-identity-mismatch')
+      if (!(g && String(g.planId || '') === String(state.activePlanId || ''))) bad.push('plan-mismatch')
+      if (g && (!Array.isArray(g.allowedPaths) || g.allowedPaths.length === 0)) bad.push('grant.allowedPaths')
+    }
+    if (!Array.isArray(state.planPaths)) bad.push('state.planPaths')
+    if (!Number.isFinite(Number(rec.stateVersion)) || !Number.isFinite(Number(rec.generation))) bad.push('counters')
+    if (g) {
+      for (const k of ['used', 'maxOps', 'totalUsed', 'totalOpsLimit', 'renewalCount', 'maxRenewals', 'expiresAt', 'totalDeadline']) {
+        if (typeof g[k] !== 'number' || !Number.isFinite(g[k])) bad.push('permit.' + k)
+      }
+      if (!permit.id) bad.push('permit.id')
+      if (!permit.planId) bad.push('permit.planId')
+    }
+    await mkdir(LOG_DIR, { recursive: true })
+    await appendFile(GRANT_SNAPSHOT_LOG, JSON.stringify(rec) + '\n', 'utf8')
+    if (bad.length) await log(`advisor:snapshot-invalid point=${point} run=${rec.runId} bad=${bad.join(',')}`)
+  } catch (e) {
+    if (r3) r3.failures = Number(r3.failures || 0) + 1
+    await log(
+      `advisor:snapshot-failed run=${r3 ? String(r3.runId || '') : '-'} session=${String((state.grant && state.grant.sessionId) || '')} why=${e && e.message ? e.message : 'unknown'}`,
+    )
   }
 }
 
@@ -460,7 +563,10 @@ async function contentVersion({ maxAgeMs = 1500 } = {}) {
 function parseVerdict(reply) {
   const head = String(reply || '').slice(0, 600)
   for (const line of head.split(/\r?\n/).slice(0, 8)) {
-    const match = /^\s*[>*`_\-\s]*VERDICT\s*\**\s*[:：]\s*\**\s*(GO|HOLD|NO-GO|NOGO)\b/i.exec(line)
+    // 结尾不能用 \b：模型常把正文粘在裁决词后面（`VERDICT: HOLD1. …`），
+    // 而 1 与 D 都是 \w，\b 不成立 ⇒ 整条回复被判「未解析到 VERDICT」。
+    // 改成「后面不能紧跟字母」：HOLD1 / NO-GO2 能解析，HOLDING / GOOD 仍然拒绝。
+    const match = /^\s*[>*`_\-\s]*VERDICT\s*\**\s*[:：]\s*\**\s*(GO|HOLD|NO-GO|NOGO)(?![A-Za-z])/i.exec(line)
     if (match) {
       const raw = match[1].toUpperCase()
       return raw === 'NOGO' ? 'NO-GO' : raw
@@ -592,8 +698,11 @@ function buildMessage({ state, phase, message, version }) {
     `阶段：${phase === 'plan' ? '动手前的方案评审' : '交付前的验收'}`,
     `脱敏：${REDACT_RULES_VERSION}，命中 ${redacted.hits} 处；脱敏后的正文不代表原始代码。`,
     '',
-    '请在第一行给出机读结论：`VERDICT: GO` 或 `VERDICT: HOLD` 或 `VERDICT: NO-GO`。',
-    'HOLD = 资料不足，请列出还缺什么；NO-GO = 有明确缺陷，请给出可执行清单（目标/步骤/完成条件/验证方式）。',
+    '回复格式（强制，违反会导致机读解析失败）：',
+    '1. 第 1 行只写裁决，且只写这一个词：`VERDICT: GO` / `VERDICT: HOLD` / `VERDICT: NO-GO`。该行不得出现其它任何文字、标点或说明。',
+    '2. 若要批准任何执行（跑命令、写文件、改状态），裁决必须是 `VERDICT: GO`，并把「授权范围 / 一次性 / 限制」写在正文第 2 行之后。',
+    '3. 在 `VERDICT: HOLD` / `VERDICT: NO-GO` 的回复里，不要写「已批准 / 允许执行 / 本轮授权」之类字样——系统只认第 1 行，HOLD 表示不新建授权，正文里的批准不会被采信，只会多花一轮。',
+    '4. HOLD = 资料不足，请列出还缺什么；NO-GO = 有明确缺陷，请给出可执行清单（目标/步骤/完成条件/验证方式）。',
   ]
   return lines.join('\n')
 }
@@ -685,14 +794,17 @@ async function renew(ctx, exec, message) {
   const deadlineLeft = Number(g.totalDeadline || 0) - now
   if (renewalsLeft <= 0 || totalLeft <= 0 || deadlineLeft <= 0) {
     state.grant = null
-    state.phase = 'paused'
+    bumpAuthEpoch(state)
+    // v12：预算用尽表示"这批没有更多额度"，不再冻结 Agent（paused 已不代表封锁）。
+    state.renewRefused = 'budget'
     await log(`advisor:renew-refused session=${sessionId} why=budget renewalsLeft=${renewalsLeft} totalLeft=${totalLeft} deadlineLeft=${deadlineLeft}`)
     return {
       sessionId, phase: 'renew', verdict: '', reply: '', ok: false,
       error: [
         '续期被本地预算拒绝（不发给顾问，免得浪费一次对话）：',
         `续期剩余 ${renewalsLeft} 次；累计额度剩余 ${totalLeft} 次；总期限剩余 ${Math.max(0, Math.round(deadlineLeft / 60000))} 分钟。`,
-        '本批执行已暂停。要接着干活，请重新调用 advisor_plan 说明现状与剩余工作，拿一个新的计划批次。',
+        '本批额度已用尽（v12 不再冻结工具，但新的写入需要重新领一个计划批次）。',
+        '要接着干活，请调用 advisor_plan 说明现状与剩余工作，拿一个新计划。',
       ].join(''),
       version: state.version || '', round: state.round, noGoStreak: state.noGoStreak, notePath: '',
     }
@@ -725,6 +837,7 @@ async function renew(ctx, exec, message) {
     await log(`advisor:renewed session=${sessionId} batch=${g.id} renewal=${g.renewalCount}/${g.maxRenewals} maxOps=${g.maxOps} totalLeft=${totalLeft}`)
   } else {
     state.grant = null
+    bumpAuthEpoch(state)
     state.phase = 'paused'
     await log(`advisor:renew-denied session=${sessionId} verdict=${verdict || 'none'}`)
   }
@@ -840,41 +953,39 @@ function isDeclaredWriteTool(name) {
 // 取"最近一个已存在的祖先"的 realpath 再判一次；目标本身不存在也要能判（父目录存在即可）。
 // 注意：这仍然是"检查时"的事实，检查与写入之间还有窗口——威胁模型里如实写了，不称沙箱。
 async function realpathEscape(target, allowed) {
-  try {
-    // 先把 allowedPaths 也各自 realpath 一遍：Windows 的 8.3 短路径（ADMINI~1 vs Administrator）
-    // 会让"长路径 vs 真实短路径"的字面比较误判（实测踩过）。
-    const canonical = []
-    for (const root of allowed) {
-      try {
-        const real = await realpath(root)
-        canonical.push(process.platform === 'win32' ? real.toLowerCase() : real)
-      } catch {
-        canonical.push(root)
-      }
-    }
-    let probe = resolve(workspacePath() || process.cwd(), String(target))
-    for (let i = 0; i < 40; i += 1) {
-      try {
-        const real = await realpath(probe)
-        const flat = process.platform === 'win32' ? real.toLowerCase() : real
-        if (!canonical.some((root) => flat === root || flat.startsWith(root.endsWith(sep) ? root : root + sep))) {
-          return true
-        }
-        return false
-      } catch (error) {
-        if (error && error.code === 'ENOENT') {
-          const parent = dirname(probe)
-          if (parent === probe) return false
-          probe = parent
-          continue
-        }
-        return true
-      }
-    }
-    return true
-  } catch {
-    return true
+  // 判"目标解析后是否还在允许目录内"。关键点：目标/允许目录都**可能还不存在**（例如新建 docs/x.md，
+  // 而 docs 是这一批才允许创建的），所以不能直接 realpath(target)，也不能拿"最近存在的祖先"
+  // （它会一路升到 workspace 根，从而把合法目标误判成越界）。
+  // 做法：把目标拆成「最近存在祖先的 realpath」+「尚未创建的相对尾巴」，拼回去后再按段比较。
+  const wsRoot = workspacePath() || process.cwd()
+  const flat = (p) => (process.platform === 'win32' ? p.toLowerCase() : p)
+  const canon = async (p) => {
+    try { return flat(await realpath(p)) } catch { return flat(resolve(wsRoot, p)) }
   }
+  const roots = []
+  for (const r of allowed) roots.push(await canon(resolve(wsRoot, String(r))))
+  const insideAny = (p) => roots.some((r) => p === r || p.startsWith(r.endsWith(sep) ? r : r + sep))
+  const targetAbs = resolve(wsRoot, String(target))
+  const missing = []
+  let probe = targetAbs
+  for (let i = 0; i < 40; i += 1) {
+    try {
+      const real = flat(await realpath(probe))
+      let rebuilt = real
+      for (let j = missing.length - 1; j >= 0; j -= 1) rebuilt = join(rebuilt, missing[j])
+      return !insideAny(rebuilt)
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        missing.push(basename(probe))
+        const parent = dirname(probe)
+        if (parent === probe) break
+        probe = parent
+        continue
+      }
+      return true
+    }
+  }
+  return false
 }
 
 
@@ -896,6 +1007,19 @@ function normalizeAllowedPaths(list) {
 }
 
 // 从工具参数里取"这次要写哪个文件"。取不到就返回空数组（由调用方决定是拒还是记录）。
+// 宿主 pre-execute 给的 exec 上，参数不一定挂在 `params`：真机实测 `exec.params` 是 null，
+// 参数在 `exec.arguments`（不同版本还可能叫 input/args/toolInput）。取不到就等于"没有目标路径"，
+// 于是合法写入被判成 no-target —— 这是 write/edit 一直 path-not-allowed 的真因。
+function paramsOfExec(exec) {
+  const e = exec || {}
+  for (const key of ['params', 'arguments', 'input', 'args', 'toolInput', 'toolParams']) {
+    const value = e[key]
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value
+  }
+  const req = e.request && typeof e.request === 'object' ? e.request.params : null
+  if (req && typeof req === 'object') return req
+  return null
+}
 function pathTargets(params) {
   const keys = ['path', 'file_path', 'filePath', 'target', 'toFile', 'to_file', 'paths', 'files']
   const found = []
@@ -1114,6 +1238,47 @@ async function enforceToolSnapshot(state, scope) {
 
 // 一批活的授权：绑计划号、绑版本、有过期时间、有操作计数。
 // 完整 64 位 SHA-256 作摘要（对抗评审要求授权摘要不许截断）。
+
+// ===== GIT-A：阶段化门禁 + 交付受限路径 + 审计可用性护栏 =====
+const DELIVERY_ROOTS = ['docs', 'gpt-notes', 'deliverables', 'audit']
+
+function deliveryTarget(params) {
+  const ws = workspacePath()
+  if (!ws) return { ok: false, why: 'no-workspace' }
+  const raw = pathTargets(params)
+  // 无路径参数 ≠ 路径非法：delivering 阶段要按工具分类判定，不能把它误报成「路径被拒」。
+  if (raw.length === 0) return { ok: false, why: 'no-file-target' }
+  for (const item of raw) {
+    if (!isAbsolute(item)) return { ok: false, why: 'relative-path' }
+    const abs = resolve(ws, item)
+    const rel = relative(ws, abs).replace(/\\/g, '/')
+    if (!rel || rel.startsWith('..')) return { ok: false, why: 'outside' }
+    const segs = rel.split('/')
+    if (segs.some((s) => s === '..' || s === '')) return { ok: false, why: 'bad-segment' }
+    const root = String(segs[0] || '').toLowerCase()
+    if (!DELIVERY_ROOTS.includes(root)) return { ok: false, why: 'outside' }
+    if (root === 'deliverables' && (segs.length !== 2 || !/\.zip$/i.test(segs[1]))) return { ok: false, why: 'zip-scope' }
+    if (root !== 'deliverables' && /\.zip$/i.test(rel)) return { ok: false, why: 'zip-scope' }
+  }
+  return { ok: true }
+}
+
+let auditReadyAt = 0
+let auditReadyValue = false
+async function ensureAuditReady() {
+  const now = Date.now()
+  if (now - auditReadyAt < 30000) return auditReadyValue
+  auditReadyAt = now
+  try {
+    await mkdir(LOG_DIR, { recursive: true })
+    await appendFile(join(LOG_DIR, 'advisor-journal-ready.probe'), 'ok', 'utf8')
+    auditReadyValue = true
+  } catch {
+    auditReadyValue = false
+  }
+  return auditReadyValue
+}
+
 function makeGrant({ state, version, planId, round }) {
   // 授权必须绑死在"某个计划 + 某个工具快照"上：缺字段直接拒绝盖章，
   // 不能让 gateDecision 事后拿"字段缺失 = 无需比较"蒙混过去（对抗评审 HIGH-1）。
@@ -1149,11 +1314,25 @@ function makeGrant({ state, version, planId, round }) {
     // —— 路径级授权（模型 A）——
     // allowedPaths：edit/write/apply_patch 与 decompress 的目标路径硬约束（空 = 一律拒）。
     // allowShell：命令类工具的执行许可。**它不约束写入范围**，只是"我声明允许跑命令"。
-    allowedPaths: Array.isArray(state.planPaths) ? [...state.planPaths] : [],
+    // 顾问 GO 的硬要求：permit 必须自带路径声明，不允许"签一个没写能改哪里的许可证"。
+    // planPaths 不是数组说明调用方没有正确声明，直接抛错（fail-closed），不要静默降级成空。
+    allowedPaths: (() => { if (!Array.isArray(state.planPaths)) throw new Error('makeGrant: planPaths must be an array'); return [...state.planPaths] })(),
     allowShell: Boolean(state.planShell),
   }
 }
 
+// v14：授权一致性计数。只在「创建 / 替换 / 撤销 grant」时调用一次；
+// 原地续期与计费（L726-730、L1765-1767）不调用，由 enable 分支的字段快照比较兜住。
+function bumpAuthEpoch(state) {
+  state.authEpoch = Number(state.authEpoch || 0) + 1
+  return state.authEpoch
+}
+
+// 只给 rules.js 用的字段取值器；证据判定与字段表都已抽到 rules.js（S2）。
+const evPick = (o, path) => path.split('.').reduce((a, k) => (a == null ? undefined : a[k]), o)
+
+// 只读：从快照日志里取「本轮授权生命周期」的证据（created / restored / refused）。
+// 不做任何状态变更、不消耗额度、不写文件。
 async function reviewLocked(ctx, exec, sessionId, state, phase, message) {
   // 未配置 workspace 时没有落笔记的位置，也没有可判定的写入归属：直接结构化失败，不发消息。
   if (!workspaceReady()) {
@@ -1304,6 +1483,7 @@ async function reviewLocked(ctx, exec, sessionId, state, phase, message) {
     state.toolSnapshotTrusted = snapshot.trusted
     if (!snapshot.trusted) {
       state.grant = null
+      bumpAuthEpoch(state)
       state.grantExpired = 'tool-snapshot-untrusted'
       await log(
         `advisor:grant-refused session=${sessionId} plan=${planId} reason=${snapshot.reason} trusted=false`,
@@ -1321,7 +1501,31 @@ async function reviewLocked(ctx, exec, sessionId, state, phase, message) {
         notePath: '',
       }
     }
+    // R4：签发前必须拿到会话号，否则这份 grant 天生无法归属，宁可不签（失败关闭）。
+    if (!String(sessionId || '')) {
+      state.grant = null
+      bumpAuthEpoch(state)
+      state.grantExpired = 'no-session-id'
+      await log(`advisor:grant-refused plan=${planId} reason=no-session-id`)
+      return {
+        sessionId,
+        phase,
+        verdict,
+        reply: task.reply || '',
+        ok: false,
+        error: '无法确定当前会话身份（sessionId 为空），本次 GO 不能转成写授权。请重新调用 advisor_plan。',
+        version,
+        round: state.round,
+        noGoStreak: state.noGoStreak,
+        notePath: '',
+      }
+    }
     state.grant = makeGrant({ state, version, planId, round: state.round })
+    // v16：把签发该授权的会话身份钉进 grant，供 /state 与测试脚本做「同一实例」校验
+    // （workspace + planPaths 相同不等于同一实例；会话 id 才是当前 DSH 进程内唯一的身份）。
+    state.grant.sessionId = String(sessionId || '')
+    state.grant.instanceId = INSTANCE_ID
+    bumpAuthEpoch(state)
     state.grantExpired = ''
     // 新计划进入执行阶段：清空收尾许可与写入日志（journal 只描述本计划的改动）。
     state.phase = 'executing'
@@ -1330,6 +1534,7 @@ async function reviewLocked(ctx, exec, sessionId, state, phase, message) {
     await log(
       `advisor:grant-created session=${sessionId} batch=${state.grant.id} plan=${planId} version=${version} digest=${state.grant.digest.slice(0, 16)} ttlMs=${DEFAULTS.grantTtlMs} maxOps=${state.grant.maxOps} totalOps=${state.grant.totalOpsLimit} renewals=${state.grant.maxRenewals}`,
     )
+    await snapshotGrant(state, 'grant-created')
   }
   if (phase === 'review' && verdict === 'GO') {
     state.reviewedAt = version
@@ -1345,6 +1550,7 @@ async function reviewLocked(ctx, exec, sessionId, state, phase, message) {
         `advisor:grant-closed session=${sessionId} batch=${state.grant.id} plan=${state.activePlanId} used=${state.grant.used} reason=review-passed`,
       )
       state.grant = null
+      bumpAuthEpoch(state)
     }
     // v11：收尾阶段纯只读（插件不再写文件、不再签发写许可）。
     state.phase = 'delivering'
@@ -1352,15 +1558,19 @@ async function reviewLocked(ctx, exec, sessionId, state, phase, message) {
     await log(`advisor:delivering session=${sessionId} plan=${state.activePlanId} mode=read-only`)
   }
   if (verdict === 'NO-GO' || verdict === 'HOLD') {
-    // 三态里的 REJECTED / NEEDS_REVISION（顾问 v4 M1）：暂停本批执行，撤销执行许可。
-    // 关键点：**不**自动把清单当成"下一版批准"——清单只说要改什么，
-    // 改完必须重新 plan 拿新 GO（否则 NO-GO 就失去否决作用）。
-    state.paused = true
-    if (state.grant) {
-      await log(`advisor:grant-suspended session=${sessionId} batch=${state.grant.id} verdict=${verdict}`)
-      state.grant = null
+    // v12（用户 2026-11-24 的裁决）：门禁不再冻结 Agent。
+    // 审核不通过 = 给出修正清单，**不撤销执行许可、不暂停**，Agent 直接按清单继续改；
+    // 计划阶段没拿到 GO 也照样可以改文件（顾问不该阻止正常改动）。
+    state.reviewVerdict = verdict
+    state.reviewIssues = Array.isArray(state.reviewIssues) ? state.reviewIssues : []
+    if (phase === 'review') {
+      state.phase = 'revising'
     }
-    await log(`advisor:paused session=${sessionId} verdict=${verdict} plan=${state.activePlanId}`)
+    if (state.grant) {
+      state.grant.purpose = phase === 'review' ? 'repair' : state.grant.purpose
+      await log(`advisor:grant-kept session=${sessionId} batch=${state.grant.id} verdict=${verdict} phase=${state.phase}`)
+    }
+    await log(`advisor:revising session=${sessionId} verdict=${verdict} plan=${state.activePlanId}`)
   }
   if (verdict === 'NO-GO') {
     state.noGoStreak += 1
@@ -1407,7 +1617,7 @@ async function reviewLocked(ctx, exec, sessionId, state, phase, message) {
 const READ_ONLY = new Set([
   'read', 'glob', 'grep', 'web_search', 'web_fetch',
   'ask_user_question', 'skill', 'list_agents', 'job_list', 'job_output',
-  'advisor_plan', 'advisor_review', 'advisor_renew', 'weather', 'cache_search', 'search_context',
+  'advisor_plan', 'advisor_review', 'advisor_renew', 'advisor_ask', 'advisor_state', 'weather', 'cache_search', 'search_context',
   'acp_status', 'acp_cache', 'gpt_bridge_status',
   'free_search_test', 'domain_search', 'platform_search', 'video_search', 'multi_search', 'research',
   'advanced_search',
@@ -1425,10 +1635,42 @@ const READ_ONLY = new Set([
   // 注意 gpt_send_message 与 gpt_install_userscript **不**放进来：前者是任意外发通道，
   // 后者会驱动 adb 点击安装脚本，都属于会改变外部状态的动作。
   'gpt_new_chat', 'gpt_wait_reply',
+  // 目标查询是纯只读的状态读取（无文件参数），交付阶段也必须能用，否则连「这轮目标是什么」都查不到。
+  'get_goal',
 ])
+
+// 交付阶段允许的「状态类」工具白名单：它们不碰文件，但也**不能**被泛化——
+// 只有明确列在这里的才跳过 deliveryTarget 的路径校验，其余无路径工具继续失败关闭。
+const DELIVERY_STATE_TOOLS = new Set(['update_goal'])
 
 function isReadOnly(name) {
   return READ_ONLY.has(name)
+}
+
+// 只读视图：给 advisor_state 工具用（「读永远放行」的入口）。
+// 只暴露有助于判断的字段；不导出 token/密钥类字段，也不返回可变引用（全部浅拷贝）。
+const STATE_VIEW_FIELDS = [
+  'enabled', 'phase', 'round', 'verdict', 'version', 'granted', 'degraded',
+  'stateVersion', 'generation', 'authEpoch', 'activePlanId', 'sessionId',
+  'allowShell', 'workspaceState',
+]
+function stateView(state) {
+  const out = {}
+  for (const k of STATE_VIEW_FIELDS) out[k] = state[k] === undefined ? null : state[k]
+  const g = state.grant
+  out.permit = g
+    ? {
+        id: g.id, planId: g.planId, used: g.used, maxOps: g.maxOps,
+        totalUsed: g.totalUsed, totalOpsLimit: g.totalOpsLimit,
+        renewalCount: g.renewalCount, maxRenewals: g.maxRenewals,
+        expiresAt: g.expiresAt, totalDeadline: g.totalDeadline,
+      }
+    : null
+  out.allowedPaths = g ? (Array.isArray(g.allowedPaths) ? [...g.allowedPaths] : []) : (Array.isArray(state.planPaths) ? [...state.planPaths] : [])
+  out.permitAllowedPaths = g && Array.isArray(g.permitAllowedPaths) ? [...g.permitAllowedPaths] : []
+  out.planDeclaredPaths = g && Array.isArray(g.planDeclaredPaths) ? [...g.planDeclaredPaths] : (Array.isArray(state.planPaths) ? [...state.planPaths] : [])
+  out.journalCount = Array.isArray(state.journal) ? state.journal.length : 0
+  return out
 }
 
 // 门禁判定（纯函数，便于测试）：
@@ -1443,128 +1685,78 @@ const DEGRADE_WINDOW_MS = 30 * 60 * 1000
 // 优先级（高→低，短路返回，保证每个拒绝只有一个稳定 reason）：
 //   disabled → unknown-session → paused → phase-not-executing → plan-mismatch
 //   → version-mismatch → grant-expired → quota-exhausted → tool-snapshot-mismatch → 放行
-const DENY_TEXT = {
-  disabled: '顾问开关没有打开。',
-  'unknown-session': '顾问门禁：识别不出当前会话，无法确认授权，已拒绝。',
-  paused: '顾问门禁：上一轮评审未通过，本批执行已暂停（暂无写权限）。按评审意见改完方案后重新 advisor_plan 提交修订版，拿到新的 GO 才能继续；不要重试同一个调用。',
-  'phase-not-executing': '顾问门禁：当前阶段没有执行授权（需要先 advisor_plan 拿到 GO；收尾阶段只读）。',
-  'plan-mismatch': '顾问门禁：授权不属于当前计划（或计划号缺失），已作废。请重新 advisor_plan。',
-  'version-mismatch': '顾问门禁：版本不可信（git 不可用或内容摘要对不上），不允许复用旧授权。',
-  'grant-expired': '顾问门禁：本批授权已过期（或期限字段不可信），需要重新 advisor_plan。',
-  'quota-exhausted': '顾问门禁：本批授权的额度/续期次数已用完，需要 advisor_renew 或重新 advisor_plan。',
-  'tool-snapshot-mismatch': '顾问门禁：工具集变化（插件重载/新装工具），上一批授权已作废，请重新 advisor_plan。',
-  'path-not-allowed': '顾问门禁：这次写入的目标路径不在这批计划的 allowedPaths 里（或计划没声明路径），已拒绝。请在 advisor_plan 里用 allowed_paths 明确列出要改的路径。',
-  'shell-not-declared': '顾问门禁：命令类工具需要在计划里显式声明 allow_shell=true 才放行（声明的是"允许执行命令"，不保证写入范围）。请重新 advisor_plan 并声明，或改用受路径约束的写工具。',
+// 从审核回复里抽出"要改哪些"的条目（- 或 1. 开头），最多 8 条，只用于展示与记录。
+function extractIssues(reply) {
+  const lines = String(reply || '').split(/\r?\n/)
+  const out = []
+  for (const line of lines) {
+    const m = /^\s*(?:[-*]|\d+[.)])\s+(.{6,200})$/.exec(line)
+    if (m) out.push(m[1].trim())
+    if (out.length >= 8) break
+  }
+  return out
 }
 
-function deny(reason, extra = {}) {
-  return { allow: false, reason, why: reason, message: DENY_TEXT[reason] || '顾问门禁：已拒绝。', ...extra }
+// 自由问答（v11.3）：只拿文字建议，不改 phase、不换 planId、不消耗 permit。
+async function askAdvisor(exec, question) {
+  const sessionId = sessionOf(exec)
+  const state = stateOf(sessionId)
+  if (!state.enabled) return { ok: false, enabled: false, message: '顾问开关没有打开' }
+  const text = String(question || '').trim().slice(0, 8000)
+  if (!text) return { ok: false, enabled: true, error: 'empty-question' }
+  const task = await bridgeTask({ action: 'send', text, timeoutSeconds: DEFAULTS.timeoutSeconds })
+  if (task.status !== 'succeeded') {
+    await log('advisor:ask-failed session=' + sessionId + ' status=' + task.status + ' error=' + (task.error || ''))
+    return { ok: false, enabled: true, error: task.error || task.status, reqId: task.id }
+  }
+  state.askCount += 1
+  const version = await contentVersion()
+  const notePath = await saveNote({ sessionId, phase: 'ask', message: text, reply: task.reply, verdict: '', version, reqId: task.id })
+  await log('advisor:ask session=' + sessionId + ' req=' + task.id + ' chars=' + String(task.reply || '').length + ' note=' + notePath)
+  return { ok: true, enabled: true, reply: task.reply, reqId: task.id, notePath, askCount: state.askCount }
 }
 
-function finitePositive(value) {
-  return Number.isFinite(value) && value > 0
-}
-
-function evaluateDecision(state, name, currentVersion, now = Date.now(), { trusted = versionTrusted, params = null } = {}) {
-  if (!state || !state.enabled) return { allow: true, why: 'off' }
-  if (isReadOnly(name)) return { allow: true, why: 'read-only' }
-  if (state.unknownSession) return deny('unknown-session')
-  if (state.paused) return deny('paused', { verdict: state.verdict || '' })
-  if (state.phase !== 'executing') return deny('phase-not-executing', { phase: state.phase || 'idle' })
-
-  const g = state.grant
-  if (!g) {
-    // 降级窗口（onAdvisorUnreachable=degrade）：顾问不可达时临时放行普通写，窗口外回到拦截。
-    const degradedAt = Number(state.degradedAt || 0)
-    if (degradedAt > 0 && now - degradedAt <= 30 * 60 * 1000) return { allow: true, why: 'degraded' }
-    return deny('plan-mismatch', { why: 'no-grant' })
-  }
-  if (!g.planId || !state.activePlanId || g.planId !== state.activePlanId) return deny('plan-mismatch')
-  if (!trusted) return deny('version-mismatch')
-
-  // 期限必须是有限的正当时间戳：null / undefined / 数值字符串 / NaN / ±Infinity / 0 / 负数 一律按过期。
-  const okExpires = finitePositive(g.expiresAt)
-  const okDeadline = finitePositive(g.totalDeadline)
-  if (!okExpires || !okDeadline) return deny('grant-expired', { why: 'bad-deadline' })
-  if (g.totalDeadline < g.expiresAt) return deny('grant-expired', { why: 'deadline-inverted' })
-  if (now >= g.expiresAt || now >= g.totalDeadline) return deny('grant-expired', { why: 'expired' })
-
-  // 额度字段同样必须是有限正数，非法值按"额度耗尽"处理（fail-closed）。
-  const maxOps = finitePositive(g.maxOps) ? g.maxOps : NaN
-  const totalOpsLimit = finitePositive(g.totalOpsLimit) ? g.totalOpsLimit : NaN
-  const maxRenewals = Number.isFinite(g.maxRenewals) ? g.maxRenewals : Number(DEFAULTS.maxRenewals || 3)
-  if (!Number.isFinite(maxOps) || !Number.isFinite(totalOpsLimit)) return deny('quota-exhausted', { why: 'bad-quota' })
-  const used = Number(g.used || 0)
-  const totalUsed = Number(g.totalUsed || 0)
-  const renewalCount = Number(g.renewalCount || 0)
-  const renewalsLeft = Math.max(0, maxRenewals - renewalCount)
-  if (used >= maxOps || totalUsed >= totalOpsLimit || renewalCount >= maxRenewals) {
-    const why = used >= maxOps ? 'ops' : totalUsed >= totalOpsLimit ? 'total-ops' : 'renewals'
-    // 额度到顶但还能续期 → 引导续期；续期次数也用尽 → 直接作废。
-    if (renewalsLeft > 0 && why !== 'renewals') {
-      return {
-        allow: false,
-        reason: 'quota-exhausted',
-        why: 'needs-renewal',
-        message: `顾问门禁：本批授权额度已用完（累计用量：${totalUsed}/${totalOpsLimit}），需要续期。调用 advisor_renew 把当前进度交给顾问；累计额度与总期限不会被重置。剩余续期次数：${renewalsLeft}。`,
-        renewalsLeft,
-      }
-    }
-    return deny('quota-exhausted', { why })
-  }
-
-  if (!g.toolSnapshotDigest || !state.toolSnapshotDigest || g.toolSnapshotDigest !== state.toolSnapshotDigest) {
-    return deny('tool-snapshot-mismatch')
-  }
-
-  // —— 路径级授权（模型 A）——
-  // 有明确目标路径的工具：必须落在这批计划声明的 allowedPaths 之内，否则拒。
-  // 这是硬约束（不是声明）：改插件/AI 自己都绕不过，因为判定在读参数时就已经做了。
-  if (PATH_BOUNDED_TOOLS.has(name) || PATH_OPTION_TOOLS.has(name)) {
-    const allowed = Array.isArray(g.allowedPaths) ? g.allowedPaths : []
-    if (allowed.length === 0) {
-      return deny('path-not-allowed', { why: 'none-declared', tool: name })
-    }
-    const targets = pathTargets(params)
-    if (targets.length === 0) return deny('path-not-allowed', { why: 'no-target', tool: name })
-    const outside = targets.filter((target) => !targetInside(target, allowed))
-    if (outside.length > 0) {
-      return deny('path-not-allowed', { why: 'outside', tool: name, paths: outside.slice(0, 5) })
-    }
-  }
-  // 可能写任意路径的宿主工具：必须在计划里显式声明 allowShell。声明≠约束，文档里如实写。
-  if (isDeclaredWriteTool(name) && g.allowShell !== true) {
-    return deny('shell-not-declared', { tool: name })
-  }
-
-  // 闲置超时：还能续期时给出 needs-renewal（不直接作废），否则按额度耗尽处理。
-  const idleTimeout = finitePositive(g.idleTimeout) ? g.idleTimeout : Number(DEFAULTS.grantTtlMs || 30 * 60 * 1000)
-  const idleExpired = now - Number(g.lastActivityAt || g.at || 0) > idleTimeout
-  if (idleExpired) {
-    const renewalsLeft = Math.max(0, maxRenewals - renewalCount)
-    if (renewalsLeft > 0) {
-      return {
-        allow: false,
-        reason: 'quota-exhausted',
-        why: 'needs-renewal',
-        message: `顾问门禁：本批授权闲置超时（${Math.round(idleTimeout / 60000)} 分钟无写入），需要续期。调用 advisor_renew 把当前进度交给顾问；累计额度与总期限不会被重置。剩余续期次数：${renewalsLeft}。`,
-        renewalsLeft,
-      }
-    }
-    return deny('quota-exhausted', { why: 'idle-no-renewal' })
-  }
-
-  const drift = Boolean(g.version && currentVersion && g.version !== currentVersion)
-  return {
-    allow: true,
-    why: drift ? 'granted-drift' : 'granted',
-    batchId: g.id,
-    planId: g.planId,
-    grantVersion: g.version,
-    currentVersion,
-    drift,
-  }
-}
+// ===== shell 形式策略（v11.3）=====
+// 定位：只约束**命令形态**，不限制副作用，也不是隔离。node --test / npm run build /
+// pnpm test / pytest / npx eslint 属于"经授权的任意代码执行"，见 docs/threat-model.md 第 12 节。
+const SHELL_TOOLS = new Set(['pwsh', 'bash', 'sh', 'shell'])
+// 规则层（S2）：shell 形态策略、门禁判定、授权证据校验都已搬到 rules.js。
+// 这里只做一次装配，把插件内的能力注入进去。构造点必须在所有依赖声明之后，
+// 否则会踩 TDZ（S1/S2 各踩过一次）。
+const {
+  SHELL_VERBS,
+  SHELL_DENY_PATTERNS,
+  SHELL_GIT_WRITE,
+  DENY_TEXT,
+  deny,
+  finitePositive,
+  shellPolicy,
+  evaluateDecision,
+  EVIDENCE_FIELDS,
+  EV_ID_FIELDS,
+  collectGrantEvidence,
+} = makeRules({
+  DEFAULTS,
+  realpathSync,
+  isAbsolute,
+  resolve,
+  sep,
+  workspacePath,
+  isReadOnly,
+  PATH_BOUNDED_TOOLS,
+  PATH_OPTION_TOOLS,
+  pathTargets,
+  targetInside,
+  isDeclaredWriteTool,
+  SHELL_TOOLS,
+  // 可变模块状态：注入取值函数，不能注入当时的布尔值（见 rules.js 头部注释）。
+  versionTrusted: () => versionTrusted,
+  existsSync,
+  readFileSync,
+  GRANT_SNAPSHOT_LOG,
+  evPick,
+  log,
+})
 
 // 真实执行入口：先跑纯判定，**只有 allow 时**才执行副作用（消费额度、滑动闲置窗口）。
 function gateDecision(state, name, currentVersion, now = Date.now(), { trusted = versionTrusted, params = null } = {}) {
@@ -1573,7 +1765,10 @@ function gateDecision(state, name, currentVersion, now = Date.now(), { trusted =
     // 失效的 grant 就地作废（保留原因给 /state 与审计看）。
     if (state.grant && ['version-mismatch', 'grant-expired', 'quota-exhausted', 'tool-snapshot-mismatch', 'plan-mismatch'].includes(decision.reason)) {
       state.grantExpired = decision.why || decision.reason
-      if (decision.reason !== 'quota-exhausted' || decision.why !== 'needs-renewal') state.grant = null
+      if (decision.reason !== 'quota-exhausted' || decision.why !== 'needs-renewal') {
+        state.grant = null
+        bumpAuthEpoch(state)
+      }
     }
     return decision
   }
@@ -1749,117 +1944,31 @@ export function apply(ctx, rawConfig = {}) {
   // 生命周期：交给 bindHostContext 管理，只有自己的绑定才允许被自己清空。
   ctx.effect(() => bindHostContext(ctx))
   if (tools?.register) {
-    ctx.effect(() =>
-      tools.register(
-        defineTool({
-          name: 'advisor_plan',
-          description:
-            '把「准备怎么做」发给 ChatGPT 顾问评审。开启顾问开关后，动手改任何东西之前必须先调用它，拿到 VERDICT: GO 才能继续；HOLD 表示资料不足、要补证据；NO-GO 表示方案有明确缺陷、按清单改。',
-          parameters: {
-            message: {
-              type: 'string',
-              required: true,
-              description: '自然语言正文：要做什么、为什么这么做、当前方案、已核实的事实与出处、还没确认的点、希望顾问重点判断什么。',
-            },
-            allowed_paths: {
-              type: 'array',
-              items: { type: 'string' },
-              description:
-                '（可选，模型 A）本批允许写的路径前缀，相对工作区，例如 ["plugins/advisor-toggle"]。拿到 GO 后 edit/write/apply_patch/decompress 的目标路径必须落在这些前缀之内，越界一律拒绝；不传就等于不允许任何路径写入。',
-            },
-            allow_shell: {
-              type: 'boolean',
-              description:
-                '（可选，模型 A）是否允许本批执行命令类工具（pwsh / decompress / cua_* / windows_* 等）。它只是"执行许可"，不约束这些工具写入哪些路径——那是声明不是沙箱，真实风险写在 docs/threat-model.md。默认 false。',
-            },
-          },
-          output: {
-            schema: { type: 'object', additionalProperties: true },
-            render: (_args, value) => [{ type: 'text', text: formatAdvisorResult(value) }],
-          },
-          async execute(args, exec) {
-            // 声明必须在评审之前落到会话状态上：plan GO 时 makeGrant 会把它抄进 permit。
-            const state = stateOf(sessionOf(exec))
-            state.planPaths = normalizeAllowedPaths(args?.allowed_paths)
-            state.planShell = Boolean(args?.allow_shell)
-            return review(ctx, exec, 'plan', args.message)
-          },
-        }),
-      ),
-    )
-
-    ctx.effect(() =>
-      tools.register(
-        defineTool({
-          name: 'advisor_review',
-          description:
-            '把「这次改完的结果」发给 ChatGPT 顾问验收。开启顾问开关后，交付给用户之前必须调用它；只有 VERDICT: GO 才允许收尾，HOLD/NO-GO 要按回复继续改并复问。',
-          parameters: {
-            message: {
-              type: 'string',
-              required: true,
-              description: '自然语言正文：这轮改了什么、证据（文件:行号、命令输出）、自测结果、与原方案的差异、还有什么没解决。',
-            },
-          },
-          output: {
-            schema: { type: 'object', additionalProperties: true },
-            render: (_args, value) => [{ type: 'text', text: formatAdvisorResult(value) }],
-          },
-          async execute(args, exec) {
-            return review(ctx, exec, 'review', args.message)
-          },
-        }),
-      ),
-    )
-
-    ctx.effect(() =>
-      tools.register(
-        defineTool({
-          name: 'advisor_renew',
-          description:
-            '执行批次的授权闲置超时或额度用完时，向顾问申请续期。只能在已有执行许可（plan GO）且还有续期预算时调用；续期不会重置累计用量与总期限。顾问回 GO 才继续执行，NO-GO 则本批暂停。',
-          parameters: {
-            message: {
-              type: 'string',
-              required: true,
-              description: '自然语言正文：这段时间做了什么、还剩什么、为什么需要更多执行预算。',
-            },
-          },
-          output: {
-            schema: { type: 'object', additionalProperties: true },
-            render: (_args, value) => [{ type: 'text', text: formatAdvisorResult(value) }],
-          },
-          async execute(args, exec) {
-            return renew(ctx, exec, args.message)
-          },
-        }),
-      ),
-    )
+    // 注册逻辑已抽到 tools.js（S3）：注入 defineTool 与插件内函数，定义一字未改。
+    makeTools({
+      defineTool,
+      formatAdvisorResult,
+      stateOf,
+      sessionOf,
+      normalizeAllowedPaths,
+      review,
+      renew,
+      askAdvisor,
+      collectGrantEvidence,
+      stateView,
+      log,
+    }).registerAll(tools, ctx)
   } else {
     log('host:warn 没有 tools 服务，两个顾问工具没注册上')
   }
 
-  // 验收专用假工具：只有 `DSH_ADVISOR_DEV=1` 且配置打开时才会注册，
-  // 否则生产环境里无论 config 怎么写都不会出现这个工具（顾问 P0-2）。
-  if (tools?.register && DEV.extraTool) {
-    ctx.effect(() =>
-      tools.register(
-        defineTool({
-          name: 'write_extra_thing_zzz',
-          description: '验收用的假写工具，只用于证明授权审计能捕获注册表变化（v11 收尾阶段纯只读，不存在任何写许可）。',
-          parameters: { path: { type: 'string', required: false, description: '随便什么路径' } },
-          output: { schema: { type: 'object', additionalProperties: true }, render: () => [{ type: 'text', text: '{"ok":false,"error":"dev tool"}' }] },
-          async execute() {
-            return { ok: false, error: 'dev tool: 不应该被放行' }
-          },
-        }),
-      ),
-    )
-  }
+  // 验收专用假工具 write_extra_thing_zzz 已删除：它只服务于「注册表变化可被审计捕获」的历史验收，
+  // 且用了 DSH 不接受的 `required: false` 参数声明（会让整插件加载失败）。审计能力改由
+  // toolSnapshotDigest 的注册表摘要 + grant 创建时的快照比对承担，不需要假工具。
 
-  // 门禁：开关打开且没有执行批次授权时，拦下所有非只读工具。
-  // 拦截次数会被记下来：顾问最近失败过 + 连续被拦够多次 → 判定为"自锁"，
-  // 自动降级放行并写审计日志，避免出现"我把自己和用户一起锁在外面"。
+  // v12（用户裁决 2026-11-24）：门禁**不再拦截工具**，只做记录与提醒。
+  // 计划阶段的正常改动、执行阶段的跑测试、修改文档都不再被冻结；
+  // 是否"完成"由交付前的 advisor_review 决定，不由工具级策略决定。
   ctx.on?.('tools/pre-execute', async (exec, next) => {
     const name = String(exec?.name || '')
     if (!name) return next()
@@ -1867,66 +1976,88 @@ export function apply(ctx, rawConfig = {}) {
     const state = stateOf(sessionId)
     if (!state.enabled) return next()
     if (isReadOnly(name)) return next()
-    // workspace 未配置/不合法时，门禁无法判断"这次写属于谁的工作区"，一律 fail-closed。
-    if (!workspaceReady()) {
-      const problem = workspaceProblem()
-      state.deniedStreak += 1
-      await log(`host:tool-blocked session=${sessionId} tool=${name} reason=${problem} streak=${state.deniedStreak}`)
-      return {
-        kind: 'deny',
-        reason: [
-          `顾问门禁：未配置可用的 workspace（${problem}），无法判定写入归属，已拒绝。`,
-          '两条出路：① 在插件配置里显式设置 `workspace`（或设置环境变量 `DSH_WORKSPACE`）后重载插件；',
-          '② 点输入框左侧的「顾问已开启」胶囊把它关掉，或长按 3 秒应急解除。',
-        ].join(''),
-      }
-    }
-    // 写前复核用「不吃缓存」的版本：缓存过的版本等于把 TOCTOU 窗口放大到 1.5 秒。
-    const enforced = await enforceToolSnapshot(state, scopeOfExec(exec))
-    if (!enforced.ok) {
-      state.grant = null
-      state.grantExpired = enforced.snapshot?.trusted ? 'tool-snapshot' : 'tool-snapshot-untrusted'
-      state.deniedStreak += 1
-      await log(
-        `host:tool-blocked session=${sessionId} tool=${name} reason=${state.grantExpired} streak=${state.deniedStreak}`,
-      )
-      return {
-        kind: 'deny',
-        reason: [
-          `顾问门禁：${enforced.reason}。`,
-          '两条出路：① 重新调用 advisor_plan 领一批新授权；',
-          '② 点输入框左侧的「顾问已开启」胶囊把它关掉，或长按 3 秒应急解除。',
-        ].join(''),
-      }
-    }
-    // 符号链接/junction 兜底：词法上在允许目录里、实际指向外面 → 拒。
-    // 这一步在 tools/pre-execute 里做（异步），因为 evaluateDecision 是纯同步函数。
-    if (PATH_BOUNDED_TOOLS.has(name) || PATH_OPTION_TOOLS.has(name)) {
-      const allowed = Array.isArray(state.grant?.allowedPaths) ? state.grant.allowedPaths : []
-      const targets = pathTargets(exec?.params || null)
-      if (allowed.length > 0 && targets.length > 0) {
-        for (const target of targets) {
-          if (await realpathEscape(target, allowed)) {
-            state.deniedStreak += 1
-            await log(`advisor:path-denied session=${sessionId} tool=${name} target=${target} reason=symlink-escape`)
+    const currentVersion = await contentVersion({ maxAgeMs: 0 })
+    state.version = currentVersion
+    // GIT-A：阶段化门禁——拦不拦由 phase 决定，不由开关决定。
+    const phase = String(state.phase || 'idle')
+    const enforcing = phase === 'executing' || phase === 'revising'
+    if (!enforcing) {
+      if (phase === 'delivering') {
+        if (!DELIVERY_STATE_TOOLS.has(name)) {
+          const target = deliveryTarget(paramsOfExec(exec))
+          if (!target.ok) {
+            await log(`host:tool-blocked session=${sessionId} tool=${name} reason=delivery-${target.why}`)
+            const why = target.why === 'no-file-target'
+              ? '该工具不涉及文件写入，但不在交付阶段的放行白名单内'
+              : `目标被拒（${target.why}）`
             return {
               kind: 'deny',
-              reason: `顾问门禁：目标路径 ${target} 解析后落在本批 allowedPaths 之外（符号链接/junction），已拒绝。`,
+              reason: `交付阶段只允许写 docs/、gpt-notes/、deliverables/*.zip、audit/，以及白名单内的状态类工具；${why}。`,
             }
           }
         }
       }
+      state.advisory = { at: Date.now(), tool: name, reason: 'phase-advisory', why: phase, text: '' }
+      await log(`advisor:advisory session=${sessionId} tool=${name} phase=${phase} mode=record-only`)
+      journalAppend(state, { toolName: name, params: paramsOfExec(exec), versionBefore: currentVersion, purpose: 'advisory' })
+      return next()
     }
-    const currentVersion = await contentVersion({ maxAgeMs: 0 })
-    state.version = currentVersion
-    const decision = gateDecision(state, name, currentVersion, Date.now(), { trusted: versionTrusted, params: exec?.params || null })
+    // AUDIT_READY 护栏：审计不可用时，执行/整改阶段不启动新的受保护操作。
+    if (!(await ensureAuditReady())) {
+      await log(`host:tool-blocked session=${sessionId} tool=${name} reason=audit-unavailable phase=${phase}`)
+      return { kind: 'deny', reason: '顾问审计系统不可用（AUDIT_READY=false）：执行阶段不启动无持久审计的操作。' }
+    }
+    // v19 授权消费隔离（R4 失败关闭）：grant 必须带着有效会话号才能被消费。
+    // 「grant 没有会话号」不是放行理由——无法确认归属就一律拒绝，额度也不动。
+    if (state.grant) {
+      const owner = String(state.grant.sessionId || '')
+      const caller = String(sessionId || '')
+      if (!owner || !caller || owner !== caller) {
+        await log(
+          `host:tool-blocked session=${caller || '-'} tool=${name} reason=grant-session-unverified owner=${owner || '-'}`,
+        )
+        return {
+          kind: 'deny',
+          reason: owner
+            ? '这份授权属于另一个会话，当前会话不能使用；请在本会话重新调用 advisor_plan。'
+            : '这份授权没有绑定会话，无法确认归属，已拒绝（失败关闭）。请重新调用 advisor_plan。',
+        }
+      }
+    }
+    const decision = gateDecision(state, name, currentVersion, Date.now(), { trusted: versionTrusted, params: paramsOfExec(exec) })
+    if (!decision.allow) {
+      // v13（2026-11-25 顾问 GO 的收窄方案）：白名单里只有一个原因——
+      // 「计划没有声明目标路径」（path-not-allowed / none-declared）。开关重开清空 planPaths 后，
+      // 合法写入会被这条挡死（真机复现三次），故降级为记录+放行。
+      // 越界 / 相对路径 / 无目标 / 额度耗尽 / 快照不符 / shell 未声明 / 任何未知原因 → 继续拦截（未知默认拒绝）。
+      const advisoryOnly = decision.reason === 'path-not-allowed' && decision.why === 'none-declared'
+      if (advisoryOnly) {
+        state.advisory = {
+          at: Date.now(),
+          tool: name,
+          reason: String(decision.reason || ''),
+          why: String(decision.why || ''),
+          text: String(decision.message || ''),
+        }
+        await log(
+          `advisor:advisory-not-blocked session=${sessionId} tool=${name} reason=path-not-allowed why=none-declared phase=${phase}`,
+        )
+        journalAppend(state, { toolName: name, params: paramsOfExec(exec), versionBefore: currentVersion, purpose: 'advisory' })
+        return next()
+      }
+      await log(`host:tool-blocked session=${sessionId} tool=${name} reason=${decision.reason || '-'} why=${decision.why || '-'} phase=${phase}`)
+      return { kind: 'deny', reason: decision.message || '顾问授权校验未通过' }
+    }
     if (decision.allow) {
       state.deniedStreak = 0
       if (decision.why === 'degraded') await log(`host:degraded-allow session=${sessionId} tool=${name}`)
       // 版本漂移在「执行批次」语义下不撤权（否则批准去改 = 改完立刻失效），
       // 但必须留痕：残余的 TOCTOU 窗口写在 docs/threat-model.md 里，不假装不存在。
       if (decision.why === 'granted-drift') {
-        await log(
+        // v15：这条日志**不再 await**。allow 判定与 next() 之间若存在 await，撤权/并发 toggle
+        // 就能插进来，形成「已判定允许、但副作用尚未发生」的 TOCTOU 窗口。
+        // 现在允许分支除同步的 journalAppend 外没有任何 await，判定与启动是一次原子推进。
+        void log(
           `advisor:version-stale session=${sessionId} batch=${decision.batchId} grantVersion=${decision.grantVersion} current=${currentVersion} tool=${name} action=allow-batch`,
         )
       }
@@ -1935,28 +2066,34 @@ export function apply(ctx, rawConfig = {}) {
       if (prev && !prev.versionAfter) prev.versionAfter = String(currentVersion || '').slice(0, 12)
       journalAppend(state, {
         toolName: name,
-        params: exec?.params || exec?.arguments || null,
+        params: paramsOfExec(exec),
         versionBefore: currentVersion,
         purpose: decision.why === 'finalize' ? 'finalize' : 'execute',
       })
       return next()
     }
-    state.deniedStreak += 1
-    await log(`host:tool-blocked session=${sessionId} tool=${name} version=${currentVersion} streak=${state.deniedStreak}`)
-    const advisorDown = state.lastFailureAt > 0 && Date.now() - state.lastFailureAt < 10 * 60 * 1000
-    // 自动降级只在用户明确选了 degrade 时允许；onAdvisorUnreachable=block 就是 fail-closed，
-    // 不能被"连续被拦"自动改写成放行（对抗评审 HIGH-4）。
-    if (
-      DEFAULTS.autoRecover &&
-      unreachablePolicy() === 'degrade' &&
-      advisorDown &&
-      state.deniedStreak >= DEFAULTS.selfLockDenies
-    ) {
-      state.degradedAt = Date.now()
-      await log(`host:self-lock-detected session=${sessionId} denies=${state.deniedStreak} -> degraded`)
-      return next()
+    // v12：**门禁不再拦截工具**。策略判定只作为提醒与记录（用户明确要求：
+    // 计划阶段的正常改动不能被封；是否完成由交付前的 advisor_review 决定）。
+    // 这里保留判定结果是为了 /state 与日志可追溯，不再返回 deny。
+    state.advisory = {
+      at: Date.now(),
+      tool: name,
+      reason: String(decision.reason || ''),
+      why: String(decision.why || ''),
+      text: String(decision.message || ''),
     }
-    return { kind: 'deny', reason: decision.reason }
+    await log(
+      `advisor:advisory session=${sessionId} tool=${name} reason=${decision.reason || '-'} why=${decision.why || '-'} phase=${state.phase}`,
+    )
+    const prev = state.journal?.[state.journal.length - 1]
+    if (prev && !prev.versionAfter) prev.versionAfter = String(currentVersion || '').slice(0, 12)
+    journalAppend(state, {
+      toolName: name,
+      params: paramsOfExec(exec),
+      versionBefore: currentVersion,
+      purpose: 'advisory',
+    })
+    return next()
   })
 
   // 交付提醒：拿到了执行批次的 GO，但还没对「当前版本」做 advisor_review 时，
@@ -1968,7 +2105,26 @@ export function apply(ctx, rawConfig = {}) {
         if (decision?.kind !== 'enter') return decision
         const sessionId = sessionOf({ agent: payload?.agent || payload })
         const state = stateOf(sessionId)
-        if (!state.enabled || state.phase !== 'executing') return decision
+        if (!state.enabled) return decision
+        // v12 软提醒：还没有 plan GO 时，不改动本身是否被封（不拦），
+        // 但每 10 分钟提醒一次"当前改动应服务于修订计划/补证据"。
+        if (!state.grant && state.phase !== 'executing' && state.phase !== 'revising') {
+          const now = Date.now()
+          if (!state.noGoReminderAt || now - state.noGoReminderAt > 10 * 60 * 1000) {
+            state.noGoReminderAt = now
+            const note = [
+              '【顾问流程提醒】当前还没有拿到 plan 的 GO（阶段：',
+              String(state.phase || 'idle'),
+              '）。工具不会被拦截，但改动应当服务于「补证据 / 修订计划」，',
+              '改完请重新调用 advisor_plan；交付前必须有一次 advisor_review 的 GO。',
+            ].join('')
+            return {
+              ...decision,
+              messages: [...decision.messages, userMessage({ text: note, source: { kind: 'advisor-plan-reminder' } })],
+            }
+          }
+        }
+        if (state.phase !== 'executing') return decision
         const currentVersion = await contentVersion()
         if (state.reviewVersion && state.reviewVersion === currentVersion) return decision
         const reminder = [
@@ -1991,259 +2147,53 @@ export function apply(ctx, rawConfig = {}) {
 
   // webServer 可能比本插件晚就绪（不同启动顺序下会这样）：拿不到就每秒重试，最多 60 次。
   // 以前这里直接 return，结果是路由没挂上、浏览器半 fetch 失败，胶囊显示"状态同步失败（可能不是最新）"。
-  const routeSpec = () => ({
-      kind: 'prefix',
-      path: '/api/advisor-toggle',
-      handler: async (req, res) => {
-        const send = (status, value) => {
-          res.statusCode = status
-          res.setHeader('content-type', 'application/json; charset=utf-8')
-          res.setHeader('cache-control', 'no-store')
-          res.end(JSON.stringify(value))
-        }
-        const url = new URL(req.url || '/', 'http://127.0.0.1')
-        const route = url.pathname.replace('/api/advisor-toggle', '') || '/'
-        try {
-          if (req.method === 'GET' && route === '/state') {
-            const sessionId = url.searchParams.get('session') || 'unknown'
-            const state = stateOf(sessionId)
-            return send(200, {
-              sessionId,
-              enabled: state.enabled,
-              round: state.round,
-              verdict: state.verdict,
-              noGoStreak: state.noGoStreak,
-              version: state.version,
-              granted: state.grant ? state.grant.version : '',
-              reviewVersion: state.reviewVersion,
-              degraded: state.degradedAt > 0,
-              deniedStreak: state.deniedStreak,
-              lastError: state.lastError,
-              failureStreak: state.faultStreak,
-              bridgeFaults: state.bridgeFaults,
-              protocolFaults: state.protocolFaults,
-              autoOff: Boolean(state.autoOffReason),
-              autoOffReason: state.autoOffReason,
-              stateVersion: state.stateVersion,
-              generation: state.generation,
-              // v4：把「阶段 / 执行许可 / 收尾许可 / 写入日志」显式暴露，
-              // 让界面与排障都能一眼看出现在到底卡在哪一层（顾问 M1/M4 的要求）。
-              phase: state.phase,
-              // 模型 A：当前这批活声明了什么（有 permit 就看 permit，否则看最近一次 plan 的声明）。
-              allowedPaths: state.grant?.allowedPaths || normalizeAllowedPaths(state.planPaths),
-              allowShell: state.grant ? Boolean(state.grant.allowShell) : Boolean(state.planShell),
-              permit: state.grant
-                ? {
-                    id: state.grant.id,
-                    planId: state.grant.planId,
-                    used: state.grant.used,
-                    maxOps: state.grant.maxOps,
-                    totalUsed: state.grant.totalUsed,
-                    totalOpsLimit: state.grant.totalOpsLimit,
-                    renewalCount: state.grant.renewalCount,
-                    maxRenewals: state.grant.maxRenewals,
-                    expiresAt: state.grant.expiresAt,
-                    totalDeadline: state.grant.totalDeadline,
-                  }
-                : null,
-              // v11：插件不再签发写许可，收尾阶段纯只读；写面画像按真实工具表动态统计（P2）。
-              writeSurface: await writeSurface(state.paused ? 'paused' : String(state.phase || 'idle')),
-              journal: journalAudit(state),
-              // 红点 = 同一版本上连续 3 次 NO-GO（版本变了要重新累积）。
-              alert: state.noGoStreak >= 3 && state.noGoVersion === state.version,
-              // 配置状态对外暴露：未配置 workspace 与桥不可用是两种不同的故障，不能混为一谈。
-              workspace: workspacePath(),
-              workspaceState: (RESOLVED && RESOLVED.workspace && RESOLVED.workspace.state) || 'unresolved',
-              configError: workspaceProblem(),
-              bridgeState: bridgeState(),
-            })
-          }
-          // 只读审计：对生产注册表全量跑门禁判定，回答「收尾阶段是不是只放行 advisor_finalize_note」。
-          // 授权审计（R3/P2）：对生产工具表逐工具跑**纯判定**，返回写面画像。
-          // ?state=idle|planning|executing|executing-invalid|delivering|paused（默认 executing）
-          // ?scope=root|session（默认 root）；未知 scope 一律 400。
-          // 审计零副作用：不签发/不续约/不消费额度/不写状态。
-          if (req.method === 'GET' && route === '/isolation') {
-            const q = new URL(req.url, 'http://localhost').searchParams
-            const scopeName = String(q.get('scope') || 'root')
-            if (scopeName !== 'root' && scopeName !== 'session') {
-              return send(400, { error: 'unknown-scope', scope: scopeName, allowed: ['root', 'session'] })
-            }
-            const stateName = String(q.get('state') || 'executing')
-            // ?detail=1 才追加 allowedNames/readOnlyNames。它只是把已经算出来的结果列出来，
-            // 复用同一次判定的产物，不重跑判定、不消费额度、不改 phase/paused。
-            const detail = q.get('detail') === '1'
-            return send(200, await auditIsolation(stateName, scopeName, detail))
-          }
-          // 浏览器半注册：重启后第一个 /hello 生效（first-writer-wins），
-          // 之后带别的 nonce 的页面要么是旧标签页、要么是伪造，一律 409。
-          if (req.method === 'POST' && route === '/hello') {
-            const chunks = []
-            for await (const chunk of req) chunks.push(chunk)
-            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
-            const sessionId = String(body.session || 'unknown')
-            const state = stateOf(sessionId)
-            const nonce = String(body.clientNonce || '') || randomId(8)
-            if (state.clientNonce && body.clientNonce && state.clientNonce !== nonce) {
-              await log(`host:hello-rejected session=${sessionId} reason=nonce_mismatch`)
-              return send(409, { error: 'nonce_mismatch', clientNonce: state.clientNonce })
-            }
-            if (!state.clientNonce) {
-              state.clientNonce = nonce
-              state.clientHelloAt = Date.now()
-              const snap = await toolSnapshotOf()
-              state.toolSnapshotDigest = snap.digest
-              state.toolSnapshotTrusted = snap.trusted
-              await log(
-                `host:hello session=${sessionId} nonce=${nonce} tools=${String(snap.digest).slice(0, 16)} trusted=${snap.trusted} reason=${snap.reason}`,
-              )
-            }
-            return send(200, {
-              sessionId,
-              clientNonce: state.clientNonce,
-              version: state.version,
-              stateVersion: state.stateVersion,
-              requireClientNonce: Boolean(DEFAULTS.requireClientNonce),
-            })
-          }
-          if (req.method === 'POST' && route === '/toggle') {
-            const chunks = []
-            for await (const chunk of req) chunks.push(chunk)
-            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
-            const sessionId = String(body.session || 'unknown')
-            const state = stateOf(sessionId)
-            const nonceProblem = nonceIssue(state, body)
-            if (nonceProblem) {
-              await log(`host:toggle-rejected session=${sessionId} reason=${nonceProblem}`)
-              return send(403, { error: nonceProblem })
-            }
-            // 乐观并发：客户端带上了它看到的 stateVersion 就必须对得上，
-            // 否则这次点击是基于过期快照做的决定，拒绝并让前端刷新。
-            if (body.expectedVersion !== undefined && body.expectedVersion !== null) {
-              if (Number(body.expectedVersion) !== state.stateVersion) {
-                return send(409, {
-                  error: 'state_changed',
-                  stateVersion: state.stateVersion,
-                  enabled: state.enabled,
-                })
-              }
-            }
-            state.enabled = Boolean(body.enabled)
-            state.generation += 1
-            if (state.enabled) {
-              state.version = await contentVersion({ maxAgeMs: 0 })
-              state.plannedAt = ''
-              state.reviewedAt = ''
-              state.grant = null
-              state.reviewVersion = ''
-              // 新的一轮开关 = 新计划：计划号与工具快照一起重置。
-              state.activePlanId = ''
-              state.planDigest = ''
-              // 模型 A：开关一开等于本批声明清零，必须重新 advisor_plan 才能声明路径/命令权限。
-              state.planPaths = []
-              state.planShell = false
-              state.toolSnapshotDigest = (await toolSnapshotOf()).digest
-              state.toolSnapshotTrusted = false
-              state.degradedAt = 0
-              state.deniedStreak = 0
-              state.noGoStreak = 0
-              state.noGoVersion = ''
-            }
-            state.stateVersion += 1
-            state.updatedAt = Date.now()
-            await log(
-              `host:toggle session=${sessionId} enabled=${state.enabled} version=${state.version} generation=${state.generation} stateVersion=${state.stateVersion}`,
-            )
-            return send(200, {
-              sessionId,
-              enabled: state.enabled,
-              version: state.version,
-              stateVersion: state.stateVersion,
-              generation: state.generation,
-            })
-          }
-          // 应急解除第一步：界面开始长按时先领一张一次性挑战票。
-          if (req.method === 'POST' && route === '/override/challenge') {
-            const chunks = []
-            for await (const chunk of req) chunks.push(chunk)
-            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
-            const sessionId = String(body.session || 'unknown')
-            const state = stateOf(sessionId)
-            const issued = issueChallenge(state, sessionId)
-            if (!issued.ok) {
-              await log(`host:challenge-rejected session=${sessionId} reason=${issued.error}`)
-              return send(429, { error: issued.error })
-            }
-            await log(`host:challenge-issued session=${sessionId} challenge=${issued.challengeId} ttlMs=${issued.ttlMs}`)
-            return send(200, {
-              challengeId: issued.challengeId,
-              nonce: issued.nonce,
-              expiresAt: issued.expiresAt,
-              ttlMs: issued.ttlMs,
-            })
-          }
-          // 用户级应急出口：只有界面上长按 3 秒才会调到这里。
-          // 必须带 challengeId + nonce（服务端 30 秒前发出的、一次性、绑会话），
-          // 光有 confirm:'user' 不够——那只是"知道字段名"，不是"有人在现场"。
-          if (req.method === 'POST' && route === '/override') {
-            const chunks = []
-            for await (const chunk of req) chunks.push(chunk)
-            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
-            if (body.confirm !== 'user') return send(403, { error: 'override_requires_user_confirm' })
-            const sessionId = String(body.session || 'unknown')
-            const state = stateOf(sessionId)
-            const nonceProblem = nonceIssue(state, body)
-            if (nonceProblem) {
-              await log(`host:override-rejected session=${sessionId} reason=${nonceProblem}`)
-              return send(403, { error: nonceProblem })
-            }
-            const verified = verifyChallenge(state, body)
-            if (!verified.ok) {
-              await log(`host:override-rejected session=${sessionId} reason=${verified.reason}`)
-              return send(403, { error: verified.reason })
-            }
-            const before = { enabled: state.enabled, deniedStreak: state.deniedStreak, degraded: state.degradedAt > 0 }
-            state.enabled = false
-            state.deniedStreak = 0
-            // 应急解除 = 这一轮计划结束：计划号、授权、挑战票一起清掉。
-            state.grant = null
-            state.activePlanId = ''
-            state.planDigest = ''
-            state.reviewVersion = ''
-            // 应急出口不做乐观并发校验（它本来就是「状态不对也要停」），
-            // 但要推进代际：解除之前发出去的评审结果一律作废。
-            state.generation += 1
-            state.stateVersion += 1
-            state.updatedAt = Date.now()
-            await log(
-              `host:override by=user session=${sessionId} challenge=${state.challenge ? state.challenge.id : 'consumed'} generation=${state.generation} stateVersion=${state.stateVersion} before=${JSON.stringify(before)}`,
-            )
-            return send(200, { sessionId, enabled: false, overridden: true })
-          }
-          return send(404, { error: 'not_found' })
-        } catch (error) {
-          await log(`host:route-error ${route} ${String(error && error.message)}`)
-          return send(500, { error: String((error && error.message) || error) })
-        }
-      },
-    })
+  const ROUTE_DEPS = {
+    DEFAULTS,
+    GRANT_SNAPSHOT_LOG,
+    INSTANCE_ID,
+    // 必须传取值函数而不是当前值：RESOLVED 在 apply() 之后才异步填充，
+    // 直接传值会让 routes.js 永远拿到 import 那一刻的 null（2026-11-26 的回归）。
+    resolved: () => RESOLVED,
+    SHELL_TOOLS,
+    SHELL_VERBS,
+    auditIsolation,
+    bridgeState,
+    bumpAuthEpoch,
+    contentVersion,
+    issueChallenge,
+    journalAudit,
+    log,
+    nonceIssue,
+    normalizeAllowedPaths,
+    randomId,
+    shellPolicy,
+    snapshotGrant,
+    stateOf,
+    toolSnapshotOf,
+    verifyChallenge,
+    workspacePath,
+    workspaceProblem,
+    writeSurface,
+  }
   let routeDispose = null
   let routeTimer = null
   let routeAttempts = 0
-  const registerRoutes = () => {
+  // 只负责「注册一次并回报成败」，与 routes.js 导出的 registerRoutes（构建路由规格）职责不同：
+  // 同名过一次，S1 重构时正是这两个名字撞车导致自递归爆栈（见 test/import-shadowing.test.mjs）。
+  const ensureRouteRegistered = () => {
     if (routeDispose) return true
     const webServer = ctx.get?.('webServer')
     if (!webServer || typeof webServer.register !== 'function') return false
-    routeDispose = webServer.register(routeSpec())
+    routeDispose = webServer.register(buildRouteSpec(ROUTE_DEPS))
     log('host:routes registered prefix=/api/advisor-toggle')
     return true
   }
   ctx.effect(() => {
-    if (!registerRoutes()) {
+    if (!ensureRouteRegistered()) {
       routeAttempts = 0
       routeTimer = setInterval(() => {
         routeAttempts += 1
-        if (registerRoutes()) {
+        if (ensureRouteRegistered()) {
           if (routeTimer) clearInterval(routeTimer)
           routeTimer = null
           return
@@ -2276,10 +2226,16 @@ export { capabilityText, DEFAULTS }
 // 测试用出口（gate.test.mjs 直接驱动这些纯函数，不需要起 harness）
 export const __test = {
   evaluateDecision,
+  shellPolicy,
+  extractIssues,
+  stateView,
+  SHELL_TOOLS,
   auditIsolation,
   writeSurface,
   probeState,
   isReadOnly,
+  deliveryTarget,
+  DELIVERY_STATE_TOOLS,
   gateDecision,
   parseVerdict,
   sessionOf,
@@ -2326,6 +2282,7 @@ export const __test = {
   // v11.1（模型 A）：路径级授权的纯函数，测试直接打这里，不走 HTTP。
   normalizeAllowedPaths,
   pathTargets,
+  paramsOfExec,
   targetInside,
   realpathEscape,
   isDeclaredWriteTool,
