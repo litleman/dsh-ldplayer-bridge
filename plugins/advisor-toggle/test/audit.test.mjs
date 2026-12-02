@@ -43,7 +43,7 @@ test('版本摘要：同样输入必须稳定（否则每次评审版本都变�
 // ---------- 2. DENY_FILES 必须真的在收集入口生效（HIGH-6）----------
 test('拒绝名单：大小写、相对路径、目录、扩展名都要命中', () => {
   const denied = [
-    'D:\\Administrator\\allWorkFiles\\ds-workspace\\雷电bridge\\windows-bridge\\config.json',
+    'C:\\work\\bridge\\config.json',
     'CONFIG.JSON',
     'plugin/.env',
     'plugin/.env.local',
@@ -64,7 +64,7 @@ test('拒绝名单常量本身不为空（防止被静默改空）', () => {
 
 test('收集入口：命中拒绝名单时直接抛错，不读内容不外发', async () => {
   await assert.rejects(
-    () => collectMaterials({ materials: [{ rel: '雷电bridge/windows-bridge/config.json', from: 'ws' }] }),
+    () => collectMaterials({ materials: [{ rel: 'windows-bridge/config.json', from: 'ws' }] }),
     /拒绝送审/,
   );
 });

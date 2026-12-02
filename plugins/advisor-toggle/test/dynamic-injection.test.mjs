@@ -105,13 +105,13 @@ test('行为：同一个 handler 两次调用，第二次读到刚填充的 work
   assert.notEqual(first.json.workspaceState, 'ready', 'RESOLVED 还未填充时不能报 ready')
 
   // 模拟 resolveConfig() 晚到：不重建 handler，只改状态盒子。
-  box.workspace = 'D:\\Administrator\\allWorkFiles\\ds-workspace'
+  box.workspace = 'D:\\work\\ws'
   box.resolved = { workspace: { state: 'ready', path: box.workspace } }
 
   const second = makeRes()
   await spec.handler({ method: 'GET', url: '/api/advisor-toggle/state?session=s' }, second)
   assert.equal(second.json.workspaceState, 'ready', '同一个 handler 第二次调用必须读到新状态')
-  assert.equal(second.json.workspace, 'D:\\Administrator\\allWorkFiles\\ds-workspace')
+  assert.equal(second.json.workspace, 'D:\\work\\ws')
 })
 
 test('反向：按值快照写法会让第二次调用仍读不到新状态（测试能抓住这类回退）', async () => {

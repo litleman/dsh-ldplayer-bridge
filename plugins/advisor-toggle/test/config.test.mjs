@@ -1,7 +1,7 @@
 // 配置解析的边界测试：对应顾问 GO 的 A/B/D/F 组与"空值语义"8 条组合。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, symlink, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, symlink, rm, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { resolveConfig, workspaceConfig, bridgeConfig, resolveHome, resolveInside } from '../config.js'
@@ -92,6 +92,48 @@ test('bridge config.json 本身是指向 workspace 外的文件符号链接 → 
     const resolved = await workspaceConfig({ workspace: box.ws }, {})
     assert.equal(resolved.state, 'invalid')
     assert.match(resolved.reason, /bridge-config-path-escape/)
+  } finally {
+    await box.done()
+  }
+})
+
+test('仓库布局：bridge 在 <workspace>/windows-bridge 时也能解析（移植性）', async () => {
+  const box = await sandbox()
+  try {
+    const bridgeDir = join(box.ws, 'windows-bridge')
+    await mkdir(bridgeDir, { recursive: true })
+    await writeFile(join(bridgeDir, 'config.json'), JSON.stringify({ token: 't' }))
+    const resolved = await workspaceConfig({ workspace: box.ws }, {})
+    assert.equal(resolved.state, 'ready')
+    assert.equal(resolved.bridgeConfigPath, join(await realpath(box.ws), 'windows-bridge', 'config.json'))
+  } finally {
+    await box.done()
+  }
+})
+
+test('两种布局同时存在时，优先取真实存在的那个（工作区布局）', async () => {
+  const box = await sandbox()
+  try {
+    const legacy = join(box.ws, '雷电bridge', 'windows-bridge')
+    await mkdir(legacy, { recursive: true })
+    await writeFile(join(legacy, 'config.json'), JSON.stringify({ token: 'legacy' }))
+    const resolved = await workspaceConfig({ workspace: box.ws }, {})
+    assert.equal(resolved.state, 'ready')
+    assert.equal(resolved.bridgeConfigPath, join(await realpath(box.ws), '雷电bridge', 'windows-bridge', 'config.json'))
+  } finally {
+    await box.done()
+  }
+})
+
+test('DSH_BRIDGE_CONFIG 绝对路径可作为显式覆盖', async () => {
+  const box = await sandbox()
+  try {
+    const dir = join(box.ws, 'custom')
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'bridge.json'), JSON.stringify({ token: 't' }))
+    const resolved = await workspaceConfig({ workspace: box.ws }, { DSH_BRIDGE_CONFIG: join(dir, 'bridge.json') })
+    assert.equal(resolved.state, 'ready')
+    assert.equal(resolved.bridgeConfigPath, join(await realpath(box.ws), 'custom', 'bridge.json'))
   } finally {
     await box.done()
   }

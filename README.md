@@ -20,6 +20,36 @@ DSH 对话 ──工具──► 本机 Bridge (127.0.0.1:18765)
 | `windows-bridge/via/` | Via 用户脚本：在 ChatGPT 页面里领任务、填字、发送、等待生成结束、回传结果 |
 | `windows-bridge/src/` | `server.js`（HTTP 路由）、`store.js`（队列/租约）、`client.js`（CLI 用的客户端）、`adb.js`、`config.js` |
 | `LDPlayer_Via_DSH_Bridge_v0.1.2/` | 第一版设计与文档：协议 `protocol/Bridge_API_v1.md`、安装步骤、验收清单、排障 |
+| `plugins/advisor-toggle/` | DSH 侧顾问插件（门禁/裁决/审计）：`advisor_plan`/`advisor_review`/`advisor_ask`/`advisor_renew`/`advisor_state`；`paths.js` 负责机器无关的路径推导 |
+
+## 移植性（clone 下来就能跑）
+
+仓库里**没有任何机器绝对路径**，目录布局在运行时从插件自身位置向上推导：
+
+| 位置 | 仓库布局（本仓库） | 旧工作区布局（本地开发） |
+|------|--------------------|--------------------------|
+| Bridge | `<root>/windows-bridge/` | `<ws>/雷电bridge/windows-bridge/` |
+| 顾问插件 | `<root>/plugins/advisor-toggle/` | `<ws>/plugins/advisor-toggle/` |
+| 桥配置 | `<root>/windows-bridge/config.json` | `<ws>/雷电bridge/windows-bridge/config.json` |
+| 失败留痕 | `<root>/windows-bridge-state/` | `<ws>/雷电bridge/windows-bridge-state/` |
+
+两种布局都会被识别，**磁盘上真实存在的优先**。可选环境变量（都不是必需）：
+
+- `DSH_WORKSPACE`：工作区根（插件配置里的 `workspace` 优先）
+- `DSH_BRIDGE_CONFIG`：桥配置文件绝对路径（显式覆盖布局推导）
+- `DSH_BRIDGE_NOTES_ROOT`：失败留痕根目录（默认取 bridge 同级 `windows-bridge-state/`）
+- `DSH_ADB_PATH`：adb 可执行文件（默认 `where adb` + 常见 LDPlayer 安装位置）
+
+自查（不需要模拟器、不需要凭据）：
+
+```powershell
+cd plugins/advisor-toggle
+node --test "test/*.test.mjs"     # 254 项全绿；无 .git 时 3 项版本指纹用例自动 skip
+cd ../../windows-bridge
+node scripts/selftest.js          # 23/23，临时目录 + 随机端口
+```
+
+依赖只有一个运行前提：Windows 10/11 + Node.js ≥ 20（`windows-bridge` 与插件都是零第三方依赖）。真机链路另需雷电模拟器 + Via + adb。
 
 ## 快速开始
 

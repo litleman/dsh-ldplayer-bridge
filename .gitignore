@@ -11,6 +11,10 @@ logs/
 node_modules/
 *.log
 
+# 失败留痕（note-unattributed.js 的输出根）
+windows-bridge-state/
+**/windows-bridge-state/
+
 .DS_Store
 Thumbs.db
 ~$*

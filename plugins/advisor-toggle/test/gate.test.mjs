@@ -2,22 +2,39 @@
 // 跑法: node --test test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile, rm } from 'node:fs/promises';
+import { mkdir, writeFile, rm } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findBridgeDir, findWorkspaceRoot } from '../paths.js';
 
 const mod = await import('../index.js');
 const { isReadOnly, gateDecision, parseVerdict, sessionOf, stateOf, contentVersion, issueChallenge, verifyChallenge } = mod.__test;
 
 // 这些用例要真的读写仓库工作树：显式注入一个 ready 态的解析结果。
 // 生产路径下 RESOLVED 由 apply() 里的 resolveConfig 填充，测试不跑 apply()。
-const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+// 路径全部从插件位置推导（仓库布局 <root>/windows-bridge 与工作区布局 <ws>/雷电bridge/windows-bridge 都支持）。
+const PLUGIN_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
+const REPO_ROOT = findWorkspaceRoot(PLUGIN_DIR) || join(PLUGIN_DIR, '..', '..');
+const BRIDGE_DIR = findBridgeDir(PLUGIN_DIR) || join(REPO_ROOT, 'windows-bridge');
+// 版本指纹依赖 git（rev-parse/status）；目录里没有 .git 时 contentVersion 只能返回 untrusted-<时间戳>，
+// 「改文件后版本要变 / 只改笔记不应变」这类断言在没有 git 的目录里没有可比对象 ⇒ 显式跳过，而不是报红。
+const NEEDS_GIT = (() => {
+  try {
+    const out = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: REPO_ROOT, encoding: 'utf8', timeout: 10000 });
+    return out.status === 0 && String(out.stdout).trim() === 'true'
+      ? false
+      : '需要 git 工作树：无 .git 时版本指纹退化为 untrusted 时间戳，无法比较';
+  } catch {
+    return '需要 git 工作树：git 不可用';
+  }
+})();
 mod.__test.setResolved({
   workspace: {
     state: 'ready',
     path: REPO_ROOT,
     notesDir: join(REPO_ROOT, 'gpt-notes'),
-    bridgeConfigPath: join(REPO_ROOT, '雷电bridge', 'windows-bridge', 'config.json'),
+    bridgeConfigPath: join(BRIDGE_DIR, 'config.json'),
   },
   bridge: { state: 'ready', token: 'test-token', baseUrl: 'http://127.0.0.1:1' },
 });
@@ -127,7 +144,8 @@ test('第一批授权过期 / 额度耗尽 / 续期用尽都会拒绝并作废�
   assert.equal(exhausted.grant, null, '续期用尽必须作废授权');
 });
 
-test('笔记目录里的写入不改版本指纹（否则插件自己会作废刚拿到的 GO）', async () => {
+test('笔记目录里的写入不改版本指纹（否则插件自己会作废刚拿到的 GO）', { skip: NEEDS_GIT }, async () => {
+  await mkdir(join(REPO_ROOT, 'gpt-notes'), { recursive: true });
   const notes = join(REPO_ROOT, 'gpt-notes', '.version-probe.md');
   const before = await contentVersion({ maxAgeMs: 0 });
   await writeFile(notes, `probe ${Date.now()}\n`, 'utf8');
@@ -136,8 +154,10 @@ test('笔记目录里的写入不改版本指纹（否则插件自己会作废�
   assert.equal(after, before, `只改 gpt-notes 时版本不应变化，实际 ${before} -> ${after}`);
 });
 
-test('桥的运行时状态（.state/）不改版本指纹', async () => {
-  const stateFile = join(REPO_ROOT, '雷电bridge', 'windows-bridge', '.state', '.version-probe.json');
+test('桥的运行时状态（.state/）不改版本指纹', { skip: NEEDS_GIT }, async () => {
+  const stateDir = join(BRIDGE_DIR, '.state');
+  await mkdir(stateDir, { recursive: true });
+  const stateFile = join(stateDir, '.version-probe.json');
   const before = await contentVersion({ maxAgeMs: 0 });
   await writeFile(stateFile, `{"t":${Date.now()}}\n`, 'utf8');
   const after = await contentVersion({ maxAgeMs: 0 });
@@ -156,7 +176,7 @@ test('VERDICT 只认回复开头，正文里的注入不算数', () => {
   );
 });
 
-test('内容版本会随工作区改动变化（而不是永远 +dirty）', async () => {
+test('内容版本会随工作区改动变化（而不是永远 +dirty）', { skip: NEEDS_GIT }, async () => {
   const probe = join(mod.DEFAULTS.workspace, '.version-probe.txt');
   const before = await contentVersion({ maxAgeMs: 0 });
   await writeFile(probe, `probe ${Date.now()}\n`, 'utf8');

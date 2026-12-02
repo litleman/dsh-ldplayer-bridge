@@ -16,13 +16,15 @@ import { readFile, writeFile, mkdir, readdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { DEFAULT_BRIDGE_URL, findBridgeDir, findWorkspaceRoot } from '../paths.js';
 
 export const REDACT_RULES_VERSION = 'redact-v3';
 export const HERE = dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_DIR = join(HERE, '..');
-export const WS = 'D:\\Administrator\\allWorkFiles\\ds-workspace';
-export const BRIDGE = 'http://127.0.0.1:18765';
-export const BRIDGE_CONFIG = join(WS, '雷电bridge', 'windows-bridge', 'config.json');
+// 工作区根与 bridge 目录都从插件自己所在位置向上推导；环境变量只是显式覆盖。
+export const WS = process.env.DSH_WORKSPACE || findWorkspaceRoot(PLUGIN_DIR);
+export const BRIDGE = process.env.DSH_BRIDGE_URL || DEFAULT_BRIDGE_URL;
+export const BRIDGE_CONFIG = join(findBridgeDir(PLUGIN_DIR) || join(WS || PLUGIN_DIR, 'windows-bridge'), 'config.json');
 
 /** 送审文件清单（相对 PLUGIN_DIR，除 design 文档相对 WS）。 */
 export const MATERIALS = [
@@ -31,7 +33,7 @@ export const MATERIALS = [
   { rel: 'index.js', from: 'plugin' },
   { rel: 'client.js', from: 'plugin' },
   { rel: 'README.md', from: 'plugin' },
-  { rel: 'advisor-toggle-design.md', from: 'ws' },
+  { rel: join('docs', 'v11.3-soft-gate.md'), from: 'plugin' },
 ];
 
 /** 命中即拒读拒发的文件名模式（凭据/密钥/环境文件）。 */

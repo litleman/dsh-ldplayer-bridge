@@ -87,14 +87,14 @@ test('顾问评审路径也要脱敏：认证头、token 字段、个人目录�
     state: { round: 1 },
     phase: 'plan',
     message: [
-      '要改的文件：D:\\Users\\litleman\\allWorkFiles\\ds-workspace\\index.js',
+      '要改的文件：D:\\Users\\someone\\project\\index.js',
       'X-DSH-Token: 7odG4SuU1sz-abcdefghijklmnop',
       '{"api_key":"sk-1234567890abcdef"}',
       'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6',
     ].join('\n'),
     version: 'v1',
   });
-  assert.ok(!text.includes('litleman'), '个人目录里的用户名要脱敏');
+  assert.ok(!text.includes('someone'), '个人目录里的用户名要脱敏');
   assert.ok(!text.includes('7odG4SuU1sz'), '桥 token 不能外发');
   assert.ok(!text.includes('sk-1234567890abcdef'), 'JSON 里的 key 不能外发');
   assert.ok(!text.includes('eyJhbGciOiJIUzI1NiIsInR5cCI6'), 'Bearer token 不能外发');

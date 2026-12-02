@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { findBridgeDir, findWorkspaceRoot } from '../paths.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SELF = join(HERE, 'v113.test.mjs')
@@ -24,13 +25,14 @@ test('交付阶段分类：get_goal 只读放行、update_goal 仅状态放行�
 })
 
 test('deliveryTarget：无路径返回 no-file-target（不再冒充 no-target），越界仍拒', () => {
-  const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
+  const REPO = findWorkspaceRoot(join(HERE, '..')) || join(HERE, '..', '..', '..')
+  const BRIDGE_DIR = findBridgeDir(join(HERE, '..')) || join(REPO, 'windows-bridge')
   mod.__test.setResolved({
     workspace: {
       state: 'ready',
       path: REPO,
       notesDir: join(REPO, 'gpt-notes'),
-      bridgeConfigPath: join(REPO, '雷电bridge', 'windows-bridge', 'config.json'),
+      bridgeConfigPath: join(BRIDGE_DIR, 'config.json'),
     },
     bridge: { state: 'ready', token: 'test-token', baseUrl: 'http://127.0.0.1:1' },
   })

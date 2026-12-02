@@ -21,8 +21,35 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
-export const ALLOWED_ROOT = path.resolve('D:/Administrator/allWorkFiles/ds-workspace/雷电bridge/windows-bridge-state');
+const HERE = path.dirname(fileURLToPath(import.meta.url));      // <bridge>/scripts
+const BRIDGE_DIR = path.resolve(HERE, '..');                    // <bridge>
+
+/**
+ * 笔记目录的固定根：只允许写进 bridge 目录的同级 state 目录，任务参数不能指定别处。
+ * 两种布局都要能定位（不再硬编码本机绝对路径）：
+ *   - 仓库布局：<repo>/windows-bridge → <repo>/windows-bridge-state
+ *   - 工作区布局：<ws>/雷电bridge/windows-bridge → <ws>/雷电bridge/windows-bridge-state
+ * 显式覆盖：环境变量 DSH_BRIDGE_NOTES_ROOT（绝对路径）。
+ */
+function resolveAllowedRoot() {
+  const override = String(process.env.DSH_BRIDGE_NOTES_ROOT || '').trim();
+  if (override && path.isAbsolute(override)) return path.resolve(override);
+  const candidates = [
+    path.resolve(BRIDGE_DIR, '..', 'windows-bridge-state'),
+    path.resolve(BRIDGE_DIR, '..', '雷电bridge', 'windows-bridge-state'),
+  ];
+  return candidates.find((dir) => {
+    try {
+      return fs.existsSync(dir);
+    } catch {
+      return false;
+    }
+  }) || candidates[0];
+}
+
+export const ALLOWED_ROOT = resolveAllowedRoot();
 export const DEFAULT_NOTES_DIR = path.join(ALLOWED_ROOT, 'notes');
 
 function fail(reason, extra = {}) {

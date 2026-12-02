@@ -4,9 +4,11 @@
 // - 提供了值但不合法（相对路径/不存在/非目录/逃逸）⇒ invalid('workspace-*')；
 // - notesDir / bridgeConfigPath 必须落在 workspace 内，符号链接逃逸一律拒绝；
 // - 桥状态与路径推导解耦：路径只是"我们会去哪里找"，状态看实际文件内容与健康探测。
+import { existsSync } from 'node:fs'
 import { realpath as fsRealpath, stat as fsStat, readFile as fsReadFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
+import { bridgeConfigCandidates } from './paths.js'
 
 export const WORKSPACE_STATES = ['ready', 'unconfigured', 'invalid']
 export const BRIDGE_STATES = ['ready', 'unconfigured', 'unreachable']
@@ -76,8 +78,24 @@ export function workspaceConfig(raw = {}, env = process.env) {
       if (!info.isDirectory()) return { state: 'invalid', reason: 'workspace-not-directory', path: chosen, source }
       const notes = await resolveInside(real, join(real, 'gpt-notes'))
       if (!notes.ok) return { state: 'invalid', reason: `notes-${notes.reason}`, path: chosen, source }
-      const bridgeFile = await resolveInside(real, join(real, '雷电bridge', 'windows-bridge', 'config.json'))
-      if (!bridgeFile.ok) return { state: 'invalid', reason: `bridge-config-${bridgeFile.reason}`, path: chosen, source }
+      // 两种布局都试：仓库里是 <root>/windows-bridge，本地工作区是 <workspace>/雷电bridge/windows-bridge。
+      // 判定顺序：
+      //   1) 磁盘上真实存在的候选优先；
+      //   2) 有候选被判定为逃逸（符号链接指到 workspace 外）而没有任何真实存在的候选 ⇒ 失败关闭，
+      //      不能因为"另一个候选恰好不存在"就把逃逸吞掉；
+      //   3) 都不存在时取第一个仍在 workspace 内的候选（保持旧的"按最近存在祖先重建"语义）。
+      const attempts = []
+      for (const candidate of bridgeConfigCandidates(real, env)) {
+        attempts.push(await resolveInside(real, candidate))
+      }
+      const usable = attempts.filter((attempt) => attempt.ok)
+      const present = usable.find((attempt) => existsSync(attempt.resolved))
+      const escape = attempts.find((attempt) => !attempt.ok)
+      const bridgeFile = present || (escape ? null : usable[0] || attempts[0])
+      if (!bridgeFile || !bridgeFile.ok) {
+        const reason = escape ? escape.reason : bridgeFile ? bridgeFile.reason : 'missing'
+        return { state: 'invalid', reason: `bridge-config-${reason}`, path: chosen, source }
+      }
       return {
         state: 'ready',
         reason: '',

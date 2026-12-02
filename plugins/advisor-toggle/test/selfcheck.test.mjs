@@ -11,7 +11,7 @@ import { scanText, scanPlugin, runSelfcheck, SCAN_TARGETS } from '../scripts/sel
 const PLUGIN_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
 
 const POSITIVE = [
-  ['windows-drive', String.raw`D:\Administrator\allWorkFiles\ds-workspace`],
+  ['windows-drive', String.raw`D:\work\project`],
   ['posix-home', '/Users/someone/project'],
   ['unc', String.raw`\\server\share\project`],
   ['dsh-home', String.raw`D:\DeepSeekHarness\database\logs\advisor-toggle.log`],
@@ -46,7 +46,7 @@ test('植入机器路径到 locale/zh.json 后自检必须失败', async () => {
     await cp(PLUGIN_DIR, target, { recursive: true, filter: (src) => !/[\\/](gpt-notes|node_modules|\.git)([\\/]|$)/.test(src) })
     const zhPath = join(target, 'locale', 'zh.json')
     const zh = JSON.parse(await readFile(zhPath, 'utf8'))
-    zh.meta.description = `${zh.meta.description || ''} ${String.raw`D:\Administrator\allWorkFiles`}`
+    zh.meta.description = `${zh.meta.description || ''} ${String.raw`D:\work`}`
     await writeFile(zhPath, JSON.stringify(zh, null, 2))
     const scan = await scanPlugin(target)
     assert.ok(scan.hits.some((hit) => hit.file.includes('zh.json')), '植入的路径必须被扫到')
@@ -97,7 +97,7 @@ test('config.js 也在扫描目标内（P0-1 回归：植入路径必须失败�
     await cp(PLUGIN_DIR, target, { recursive: true, filter: (src) => !/[\\/](gpt-notes|node_modules|\.git)([\\/]|$)/.test(src) })
     const file = join(target, 'config.js')
     const text = await readFile(file, 'utf8')
-    await writeFile(file, `${text}\n// ${String.raw`D:\Administrator\allWorkFiles\ds-workspace`}\n`)
+    await writeFile(file, `${text}\n// ${String.raw`D:\work\project`}\n`)
     const scan = await scanPlugin(target)
     assert.ok(scan.hits.some((hit) => hit.file === 'config.js'), 'config.js 里的机器路径必须被扫到')
     assert.equal((await runSelfcheck({ root: target })).ok, false)
