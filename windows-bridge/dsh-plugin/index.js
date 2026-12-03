@@ -219,6 +219,14 @@ function renderStatus(snapshot) {
 }
 
 /** The value schema DSL has no minimum/maximum, so bound the seconds here. */
+// 会话隔离：工具调用默认按"当前 DSH 会话"分对话。显式传 session 时以参数为准。
+function sessionIdOf(exec, explicit) {
+  const chosen = typeof explicit === "string" ? explicit.trim() : "";
+  if (chosen) return chosen;
+  const id = exec && exec.agent && exec.agent.session ? exec.agent.session.id : "";
+  return typeof id === "string" && id.trim() ? id.trim() : "chatgpt-main";
+}
+
 function clampSeconds(value, fallback) {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
@@ -705,7 +713,7 @@ function apply(ctx, config) {
         ]
       },
       timeoutMs: 960000,
-      async execute(args) {
+      async execute(args, exec) {
         // 前置体检：服务端/反向映射/心跳，真的异常才自愈一次；休眠交给任务入口自动唤醒。
         const prep = await prepareLink({ bridgeDir, relaunchVia: true });
         if (!prep.ok) {
@@ -722,7 +730,7 @@ function apply(ctx, config) {
         const task = await client.createTask({
           action: "new-chat",
           text: "",
-          sessionId: "chatgpt-main",
+          sessionId: sessionIdOf(exec, args.session),
           timeoutSeconds: clampSeconds(args.timeout_seconds, 60),
           clientId: prep.config.clientId
         });
@@ -811,7 +819,7 @@ function apply(ctx, config) {
         ]
       },
       timeoutMs: 960000,
-      async execute(args) {
+      async execute(args, exec) {
         const bridgeConfig = readBridgeConfig(bridgeDir);
         const timeoutSeconds = clampSeconds(args.timeout_seconds, defaultTimeoutSeconds);
 
@@ -836,7 +844,7 @@ function apply(ctx, config) {
           const chatTask = await client.createTask({
             action: "new-chat",
             text: "",
-            sessionId: args.session || "chatgpt-main",
+            sessionId: sessionIdOf(exec, args.session),
             timeoutSeconds: Math.min(timeoutSeconds, 120),
             clientId: bridgeConfig.clientId
           });
@@ -857,7 +865,7 @@ function apply(ctx, config) {
 
         const task = await client.createTask({
           text: args.text,
-          sessionId: args.session || "chatgpt-main",
+          sessionId: sessionIdOf(exec, args.session),
           timeoutSeconds,
           clientId: bridgeConfig.clientId
         });
@@ -951,7 +959,7 @@ function apply(ctx, config) {
         ]
       },
       timeoutMs: 960000,
-      async execute(args) {
+      async execute(args, exec) {
         const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
         const { task, elapsedMs, error } = await waitForTask(
           client,
@@ -1022,7 +1030,7 @@ function apply(ctx, config) {
         render: (_args, value) => [{ type: "text", text: value.summary }]
       },
       timeoutMs: 400000,
-      async execute(args) {
+      async execute(args, exec) {
         const bridgeConfig = readBridgeConfig(bridgeDir);
         const device = {
           ...bridgeConfig,
@@ -1130,7 +1138,7 @@ function apply(ctx, config) {
         render: (_args, value) => [{ type: "text", text: value.summary }]
       },
       timeoutMs: 120000,
-      async execute(args) {
+      async execute(args, exec) {
         const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
         let result;
         try {
@@ -1179,7 +1187,7 @@ function apply(ctx, config) {
         render: (_args, value) => [{ type: "text", text: value.summary }]
       },
       timeoutMs: 300000,
-      async execute(args) {
+      async execute(args, exec) {
         const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
         let result;
         try {
