@@ -18,6 +18,7 @@ import { promisify } from 'node:util'
 
 const run = promisify(execFile)
 import { bridgeConfig, resolveConfig, resolveHome } from './config.js'
+import { closeAfterGo, closeManual, gateMode, gateView, openGate, setGateMode } from './gate.js'
 import { registerRoutes as buildRouteSpec } from './routes.js'
 import { makeRules } from './rules.js'
 import { makeTools } from './tools.js'
@@ -57,6 +58,12 @@ const DEFAULTS = {
   // 顾问挂了还锁着门只会把人一起锁在外面（2026-11-19 发生在另一个会话的真实事故）。
   // 关掉是可见状态（胶囊变灰），不是静默放行；设 0 可关闭这个兜底。
   autoOffAfterFailures: 3,
+  // 拿到 GO 就自动关闭会话内开关（v15）：GO 之后进入执行/交付，开关留着会继续拦后续动作，
+  // 也会让"执行完成 → 送审"的节奏依赖人记得手动关。关掉是可见状态（胶囊变灰），不是静默放行；
+  // 回执写进状态，供 advisor_gate / scripts/gate.mjs 判断能不能重开。
+  autoCloseOnGo: true,
+  // 执行完成后自动重开只对 auto 模式生效（用户主动选择）；默认 manual：必须人工重开。
+  gateModeDefault: 'manual',
   deliveryReminder: true,
   // 一次 GO 授权的有效期与用量上限：GO 批的是「这一批活」，不是永久通行证（对抗评审 HIGH-1/MED-7）。
   grantTtlMs: 30 * 60 * 1000,
@@ -188,6 +195,14 @@ function stateOf(sessionId) {
       protocolFaults: 0,
       faultStreak: 0,
       autoOffReason: '',
+      // 开关自动控制（v15）：GO 之后自动关闭；执行完成后按模式重开。
+      // autoMode 只能是 manual（默认）或 auto（用户主动选择），见 gate.js 的 setGateMode。
+      autoMode: 'manual',
+      // 关闭回执：只有 by='go-autoclose' 且 generation 对得上才允许自动重开。
+      gateReceipt: null,
+      // 执行完成、开关被重开之后置 true：pre-step 提醒助手立刻送审。
+      reviewDue: false,
+      lastReopen: null,
       // 前端乐观并发用：每次状态变更 +1，客户端提交时带上它，服务端比较后再写。
       stateVersion: 0,
       // 授权代际：每次 toggle/override 递增，迟到的评审结果不得用于新代际。
@@ -1457,7 +1472,8 @@ async function reviewLocked(ctx, exec, sessionId, state, phase, message) {
       notePath: '',
     }
   }
-  // 拿到有效结论：故障计数清零。
+  // 拿到有效结论：故障计数清零。先落 verdict，后面「GO 自动关开关」要读它（v15）。
+  state.verdict = verdict || state.verdict
   state.bridgeFaults = 0
   state.protocolFaults = 0
   state.faultStreak = 0
@@ -1535,6 +1551,18 @@ async function reviewLocked(ctx, exec, sessionId, state, phase, message) {
       `advisor:grant-created session=${sessionId} batch=${state.grant.id} plan=${planId} version=${version} digest=${state.grant.digest.slice(0, 16)} ttlMs=${DEFAULTS.grantTtlMs} maxOps=${state.grant.maxOps} totalOps=${state.grant.totalOpsLimit} renewals=${state.grant.maxRenewals}`,
     )
     await snapshotGrant(state, 'grant-created')
+    // v15（用户 m01652）：拿到 plan GO 后自动关闭开关——执行交给 GO 的方案，
+    // 关闭是可见状态且带回执；执行完成后由人工重开（默认）或 auto 模式由脚本重开。
+    if (DEFAULTS.autoCloseOnGo) {
+      const closed = closeAfterGo(state, { phase: 'plan', planId })
+      if (closed.ok) {
+        await log(
+          `advisor:gate-auto-closed session=${sessionId} reason=plan-go plan=${planId} generation=${state.generation} stateVersion=${state.stateVersion}`,
+        )
+      } else {
+        await log(`advisor:gate-close-skipped session=${sessionId} reason=${closed.code} detail=${closed.reason}`)
+      }
+    }
   }
   if (phase === 'review' && verdict === 'GO') {
     state.reviewedAt = version
@@ -1556,6 +1584,17 @@ async function reviewLocked(ctx, exec, sessionId, state, phase, message) {
     state.phase = 'delivering'
     state.paused = false
     await log(`advisor:delivering session=${sessionId} plan=${state.activePlanId} mode=read-only`)
+    // v15：review GO 同样自动关闭开关（交付阶段本来就只读，关掉是为了让"这一批活结束"可见）。
+    if (DEFAULTS.autoCloseOnGo) {
+      const closed = closeAfterGo(state, { phase: 'review', planId: state.activePlanId })
+      if (closed.ok) {
+        await log(
+          `advisor:gate-auto-closed session=${sessionId} reason=review-go plan=${state.activePlanId} generation=${state.generation} stateVersion=${state.stateVersion}`,
+        )
+      } else {
+        await log(`advisor:gate-close-skipped session=${sessionId} reason=${closed.code} detail=${closed.reason}`)
+      }
+    }
   }
   if (verdict === 'NO-GO' || verdict === 'HOLD') {
     // v12（用户 2026-11-24 的裁决）：门禁不再冻结 Agent。
@@ -1608,6 +1647,9 @@ async function reviewLocked(ctx, exec, sessionId, state, phase, message) {
     round: state.round,
     noGoStreak: state.noGoStreak,
     notePath,
+    // v15：工具回执里带上开关现状，模型能立刻看到「GO → 开关已自动关闭」，
+    // 不用再调 advisor_state 才发现门禁已经变了。
+    gate: gateView(state),
   }
 }
 
@@ -1670,6 +1712,8 @@ function stateView(state) {
   out.permitAllowedPaths = g && Array.isArray(g.permitAllowedPaths) ? [...g.permitAllowedPaths] : []
   out.planDeclaredPaths = g && Array.isArray(g.planDeclaredPaths) ? [...g.planDeclaredPaths] : (Array.isArray(state.planPaths) ? [...state.planPaths] : [])
   out.journalCount = Array.isArray(state.journal) ? state.journal.length : 0
+  // v15：开关自动控制的状态（模式 / 关闭回执 / 是否该送审），供 advisor_gate 与脚本读。
+  out.gate = gateView(state)
   return out
 }
 
@@ -1957,6 +2001,12 @@ export function apply(ctx, rawConfig = {}) {
       collectGrantEvidence,
       stateView,
       log,
+      // v15：开关自动控制（关闭回执 / 执行完成后重开 / 模式切换）
+      gateCancel: closeManual,
+      gateOpen: openGate,
+      gateSetMode: setGateMode,
+      gateView,
+      gateModeOf: gateMode,
     }).registerAll(tools, ctx)
   } else {
     log('host:warn 没有 tools 服务，两个顾问工具没注册上')
@@ -2174,6 +2224,12 @@ export function apply(ctx, rawConfig = {}) {
     workspacePath,
     workspaceProblem,
     writeSurface,
+    // v15：开关自动控制的受控入口（与 advisor_gate 工具共用同一套条件函数）
+    gateCancel: closeManual,
+    gateOpen: openGate,
+    gateSetMode: setGateMode,
+    gateView,
+    gateModeOf: gateMode,
   }
   let routeDispose = null
   let routeTimer = null
@@ -2290,6 +2346,13 @@ export const __test = {
   PATH_OPTION_TOOLS,
   DECLARED_WRITE_TOOLS,
   DEFAULTS,
+  // v15：开关自动控制（GO 自动关 / 执行完成后按模式重开的条件校验）
+  gateMode,
+  gateView,
+  closeAfterGo,
+  closeManual,
+  openGate,
+  setGateMode,
   isVersionTrusted: () => versionTrusted,
   resetVersionCache: () => {
     versionCache.value = null

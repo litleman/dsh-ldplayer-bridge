@@ -35,17 +35,21 @@ function harness(overrides = {}) {
   return { registered, calls }
 }
 
-test('注册五个工具，名字与必填参数一致', () => {
+test('注册六个工具，名字与必填参数一致', () => {
   const { registered } = harness()
   assert.deepEqual(
     registered.map((d) => d.name),
-    ['advisor_plan', 'advisor_review', 'advisor_renew', 'advisor_ask', 'advisor_state'],
+    ['advisor_plan', 'advisor_review', 'advisor_renew', 'advisor_ask', 'advisor_state', 'advisor_gate'],
   )
   const plan = registered[0]
   assert.equal(plan.parameters.message.required, true)
   assert.equal(plan.parameters.allowed_paths.type, 'array')
   assert.equal(plan.parameters.allow_shell.type, 'boolean')
   assert.equal(registered[3].parameters.question.required, true)
+  // v15：开关自动控制入口，action 必填，其余是条件参数。
+  assert.equal(registered[5].parameters.action.required, true)
+  assert.equal(registered[5].parameters.journal_count.type, 'number')
+  assert.equal(registered[5].parameters.user_confirmed.type, 'boolean')
 })
 
 test('advisor_plan 把计划声明落到会话状态再评审', async () => {

@@ -13,6 +13,11 @@ export function makeTools(DEP) {
     collectGrantEvidence,
     stateView,
     log,
+    gateCancel,
+    gateOpen,
+    gateSetMode,
+    gateView,
+    gateModeOf,
   } = DEP
 
   function registerAll(tools, ctx) {
@@ -148,6 +153,117 @@ export function makeTools(DEP) {
             },
             async execute(_args, exec) {
               return { ok: true, state: stateView(stateOf(sessionOf(exec))) }
+            },
+          }),
+        ),
+      )
+      ctx.effect(() =>
+        tools.register(
+          defineTool({
+            name: 'advisor_gate',
+            description:
+              '开关自动控制（v15）：拿到 GO 后开关会被自动关闭；执行完成后按模式重开。action=status 看当前开关/模式/关闭回执/是否该送审；action=close 人工关闭（写人工关闭回执，auto 模式也不会自动重开）；action=open 在执行完成后重开开关——必须带 done=true 与 journal_count（与 advisor_state.gate.journalCount 一致），manual 模式（默认）下助手调用会被拒绝，只有用户选过 auto 模式才允许；action=mode 切换模式，切到 auto 必须带 user_confirmed=true（用户主动选择）。条件不满足一律 ok:false + code，不会"先开工再补"。',
+            parameters: {
+              action: {
+                type: 'string',
+                required: true,
+                description: 'status / close / open / mode',
+              },
+              mode: {
+                type: 'string',
+                description: 'action=mode 时的目标模式：manual（默认，执行完成后人工重开）或 auto（执行完成后自动重开并送审，需用户主动选择）。',
+              },
+              reason: {
+                type: 'string',
+                description: 'action=close 时的关闭原因（写进回执，便于追溯）。',
+              },
+              done: {
+                type: 'boolean',
+                description: 'action=open 时必须为 true：声明"本批执行已完成"。缺省或 false 会被拒绝（避免执行到一半就重开开关）。',
+              },
+              journal_count: {
+                type: 'number',
+                description: 'action=open 时的写入日志条数，必须等于 advisor_state.gate.journalCount（证明执行确实发生过、且调用方看的是当前状态）。',
+              },
+              user_confirmed: {
+                type: 'boolean',
+                description: 'action=mode 切到 auto 时必须为 true：表示用户明确要求自动重开，助手不得自行切换。',
+              },
+            },
+            output: {
+              schema: { type: 'object', additionalProperties: true },
+              render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+            },
+            async execute(args, exec) {
+              const sessionId = sessionOf(exec)
+              const state = stateOf(sessionId)
+              const action = String(args?.action || 'status')
+              const base = { sessionId, action, mode: gateModeOf(state) }
+              try {
+                if (action === 'status') {
+                  return { ok: true, ...base, gate: gateView(state) }
+                }
+                if (action === 'close') {
+                  const res = gateCancel(state, { reason: String(args?.reason || 'tool-close') })
+                  await log(
+                    `advisor:gate-close session=${sessionId} ok=${res.ok} code=${res.code} reason=${res.reason || ''}`,
+                  )
+                  return { ok: res.ok, ...base, code: res.code, reason: res.reason || '', gate: gateView(state) }
+                }
+                if (action === 'open') {
+                  const count = args?.journal_count === undefined || args?.journal_count === null
+                    ? null
+                    : Number(args.journal_count)
+                  const res = gateOpen(state, {
+                    actor: 'assistant',
+                    done: args?.done === true,
+                    journalCount: count,
+                  })
+                  await log(
+                    `advisor:gate-open session=${sessionId} ok=${res.ok} code=${res.code} done=${args?.done === true} journal=${count} reason=${res.reason || ''}`,
+                  )
+                  return {
+                    ok: res.ok,
+                    ...base,
+                    mode: gateModeOf(state),
+                    code: res.code,
+                    reason: res.reason || '',
+                    reviewDue: Boolean(res.reviewDue),
+                    next: res.next || '',
+                    gate: gateView(state),
+                  }
+                }
+                if (action === 'mode') {
+                  const res = gateSetMode(state, String(args?.mode || ''), {
+                    actor: 'assistant',
+                    userConfirmed: args?.user_confirmed === true,
+                  })
+                  await log(
+                    `advisor:gate-mode session=${sessionId} ok=${res.ok} mode=${gateModeOf(state)} confirmed=${args?.user_confirmed === true} code=${res.code}`,
+                  )
+                  return {
+                    ok: res.ok,
+                    ...base,
+                    mode: gateModeOf(state),
+                    code: res.code,
+                    reason: res.reason || '',
+                    gate: gateView(state),
+                  }
+                }
+                return {
+                  ok: false,
+                  ...base,
+                  code: 'bad-action',
+                  reason: 'action 只能是 status / close / open / mode',
+                }
+              } catch (error) {
+                return {
+                  ok: false,
+                  ...base,
+                  code: 'error',
+                  reason: String((error && error.message) || error),
+                }
+              }
             },
           }),
         ),

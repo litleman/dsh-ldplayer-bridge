@@ -22,6 +22,7 @@
 | --- | --- | --- |
 | `advisor_plan` | 动手前 | `tools/pre-execute` 门禁拦下所有非只读工具，拒绝理由里带当前版本号和两条出路 |
 | `advisor_review` | 交付前 | 拿到执行批次后，`agent/pre-step` 会在每一步注入「还没对当前版本做交付验收」的提醒 |
+| `advisor_gate`（v15） | 开关自动控制：看状态 / 人工关闭 / auto 模式重开 / 切模式 | 条件不满足返回 `ok:false + code`，不做任何动作（见「开关自动控制」一节） |
 
 两个工具都通过 Bridge（`http://127.0.0.1:18765`，头 `X-DSH-Token`）创建任务并轮询结果，默认等 600 秒。
 
@@ -140,6 +141,19 @@
 真机实测（116 个工具）：`readOnlyCount=19`、`deniedCount=96`、`allowedWritable=['advisor_finalize_note']`、`uniqueWritableAllow=true`、`ok=true`。
 
 验收演练用的两个开关（`devExtraTool` / `devDisableFinalizeTool`）**必须同时满足 `DSH_ADVISOR_DEV=1`** 才生效（`devFlags()`）——只把配置写成 `true` 不算数，所以生产 profile 里即使有人抄了配置也开不出假工具、摘不掉收尾工具。
+
+## 开关自动控制（v15）：拿到 GO 自动关，执行完按模式重开
+
+这里的"开关"是**会话内开关** `enabled`（不是 profile 里插件的启用状态）。两件事：
+
+1. **拿到 GO 就自动关**：`advisor_plan` / `advisor_review` 得到 `VERDICT: GO` 后，插件调 `closeAfterGo()` 把开关关掉并写回执
+   （`gateReceipt{by:go-autoclose, reason:plan-go|review-go, generation}`），工具回执里直接带 `gate.enabled=false`；
+2. **执行完成后按模式重开**：`manual`（默认）等人手动打开；`auto`（必须用户主动选择）允许脚本
+   `node scripts/gate.mjs open --done --journal-count <N>` 打开并置 `reviewDue`，助手下一轮送审。
+
+两个方向都**先过条件再动手**，条件不满足即拒绝（脚本退出码非零、工具返回 `ok:false + code`），
+条件表、状态机与边界见 [`docs/gate-automation.md`](docs/gate-automation.md)；入口是
+`advisor_gate`（`status/close/open/mode`）与 `scripts/gate.mjs`，两者共用 `gate.js` 的同一套判定。
 
 ## 已实现 / 未实现
 

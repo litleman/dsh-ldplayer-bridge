@@ -28,6 +28,11 @@ export function registerRoutes(DEP) {
     workspacePath,
     workspaceProblem,
     writeSurface,
+    gateCancel,
+    gateOpen,
+    gateSetMode,
+    gateView,
+    gateModeOf,
   } = DEP
 
   const routeSpec = () => ({
@@ -200,6 +205,55 @@ export function registerRoutes(DEP) {
               stateVersion: state.stateVersion,
               requireClientNonce: Boolean(DEFAULTS.requireClientNonce),
             })
+          }
+          if (req.method === 'POST' && route === '/gate') {
+            // v15：开关自动控制的受控入口（工具 advisor_gate 与 scripts/gate.mjs 共用同一套条件校验）。
+            const chunks = []
+            for await (const chunk of req) chunks.push(chunk)
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+            const sessionId = String(body.session || 'unknown')
+            const state = stateOf(sessionId)
+            const nonceProblem = nonceIssue(state, body)
+            if (nonceProblem) {
+              await log(`host:gate-rejected session=${sessionId} reason=${nonceProblem}`)
+              return send(403, { error: nonceProblem })
+            }
+            const action = String(body.action || 'status')
+            const base = { sessionId, action, mode: gateModeOf(state) }
+            const deny = (code, reason) => send(409, { ok: false, ...base, code, reason, gate: gateView(state) })
+            if (action === 'status') return send(200, { ok: true, ...base, gate: gateView(state) })
+            if (action === 'close') {
+              const res = gateCancel(state, { reason: String(body.reason || 'route-close') })
+              await log(`host:gate-close session=${sessionId} ok=${res.ok} code=${res.code}`)
+              if (!res.ok) return deny(res.code, res.reason || '')
+              return send(200, { ok: true, ...base, code: res.code, gate: gateView(state) })
+            }
+            if (action === 'open') {
+              const count = body.journal_count === undefined || body.journal_count === null
+                ? null
+                : Number(body.journal_count)
+              const res = gateOpen(state, { actor: 'assistant', done: body.done === true, journalCount: count })
+              await log(`host:gate-open session=${sessionId} ok=${res.ok} code=${res.code}`)
+              if (!res.ok) return deny(res.code, res.reason || '')
+              return send(200, {
+                ok: true,
+                ...base,
+                code: res.code,
+                reviewDue: Boolean(res.reviewDue),
+                next: res.next || '',
+                gate: gateView(state),
+              })
+            }
+            if (action === 'mode') {
+              const res = gateSetMode(state, String(body.mode || ''), {
+                actor: 'assistant',
+                userConfirmed: body.user_confirmed === true,
+              })
+              await log(`host:gate-mode session=${sessionId} ok=${res.ok} mode=${gateModeOf(state)} code=${res.code}`)
+              if (!res.ok) return deny(res.code, res.reason || '')
+              return send(200, { ok: true, ...base, mode: gateModeOf(state), code: res.code, gate: gateView(state) })
+            }
+            return send(400, { ok: false, ...base, code: 'bad-action', reason: 'action 只能是 status / close / open / mode' })
           }
           if (req.method === 'POST' && route === '/toggle') {
             const chunks = []
