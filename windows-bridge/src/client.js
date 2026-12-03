@@ -112,9 +112,10 @@ export class BridgeClient {
     return res.tasks;
   }
 
-  /** Via side: long-poll for one task (or {task:null}). */
-  leaseNext(clientId, heartbeat = {}) {
+  /** Via side: long-poll for one task (or {task:null} / {switch_conversation}). */
+  leaseNext(clientId, heartbeat = {}, { conversationId = '' } = {}) {
     const query = new URLSearchParams({ client_id: clientId });
+    if (conversationId) query.set('conv', String(conversationId));
     if (heartbeat.page) query.set('page', String(heartbeat.page).slice(0, 512));
     if (heartbeat.ready !== undefined) query.set('ready', heartbeat.ready ? '1' : '0');
     if (heartbeat.generating !== undefined) query.set('generating', heartbeat.generating ? '1' : '0');
@@ -124,14 +125,18 @@ export class BridgeClient {
   }
 
   /** Via side: report the outcome of a leased task. */
-  submitResult(taskId, { clientId, status = 'success', reply = '', error = '', completed = true }) {
-    return this.request('POST', `/v1/tasks/${encodeURIComponent(taskId)}/result`, {
+  submitResult(taskId, { clientId, status = 'success', reply = '', error = '', completed = true, conversationId = '', conversationUrl = '' }) {
+    const payload = {
       client_id: clientId,
       status,
       reply,
       error,
       completed
-    });
+    };
+    // 会话隔离：回传"实际所在的对话"，Bridge 用它更新该会话的绑定。
+    if (conversationId) payload.conversation_id = conversationId;
+    if (conversationUrl) payload.conversation_url = conversationUrl;
+    return this.request('POST', `/v1/tasks/${encodeURIComponent(taskId)}/result`, payload);
   }
 
   async cancelTask(taskId, reason = 'cancelled_by_dsh') {

@@ -80,6 +80,10 @@ async function main() {
   const client = new BridgeClient({ ...config, port: address.port }, { timeoutMs: 5000 });
   const C1 = 'selftest-client-a';
   const C2 = 'selftest-client-b';
+  const C3 = 'selftest-client-conv';
+  const CONV_A = 'aaaaaaaa-1111-2222-3333-444444444444';
+  const CONV_B = 'bbbbbbbb-1111-2222-3333-444444444444';
+  const CONV_C = 'cccccccc-1111-2222-3333-444444444444';
 
   console.log(`selftest: ${base}  state=${config.stateFile}\n`);
 
@@ -282,9 +286,46 @@ async function main() {
     assert(rows.length >= 1 && rows.every((t) => t.status === 'succeeded'), '过滤结果不正确');
   });
 
-  await bridge.close();
+  // ---------- 会话隔离 ----------
+  await check('会话绑定：result 回传的对话 id 被记住，并在 status 里可见', async () => {
+    const task = await client.createTask({ text: '绑定对话用', sessionId: 'selftest-conv', timeoutSeconds: 60, clientId: C3 });
+    await sleep(config.limits.minPollIntervalMs + 40);
+    const leased = await client.leaseNext(C3, { ready: true }, { conversationId: '' });
+    assert(leased.task && leased.task.id === task.id, '应领取绑定测试任务');
+    await client.submitResult(task.id, { clientId: C3, status: 'success', reply: '收到', conversationId: CONV_A });
+    const status = await client.status();
+    const bound = (status.conversations || []).find((c) => c.session_id === 'selftest-conv');
+    assert(bound && bound.id === CONV_A, `未记住对话绑定：${JSON.stringify(status.conversations)}`);
+  });
 
-  // ---------- restart recovery ----------
+  await check('会话隔离：页面停在其他对话时先下发跳转，不领任务', async () => {
+    const task = await client.createTask({ text: '需要切回对话的任务', sessionId: 'selftest-conv', timeoutSeconds: 60, clientId: C3 });
+    await sleep(config.limits.minPollIntervalMs + 40);
+    const res = await client.leaseNext(C3, { ready: true }, { conversationId: CONV_B });
+    assertEqual(res.task, null, 'task');
+    assert(res.switch_conversation && res.switch_conversation.id === CONV_A, `应要求切回 ${CONV_A}：${JSON.stringify(res)}`);
+    assertEqual(res.switch_conversation.task_id, task.id, 'task_id');
+    // 页面切回绑定对话后才领得到
+    await sleep(config.limits.minPollIntervalMs + 40);
+    const ok = await client.leaseNext(C3, { ready: true }, { conversationId: CONV_A });
+    assert(ok.task && ok.task.id === task.id, '切回后应领取成功');
+    await client.submitResult(task.id, { clientId: C3, status: 'success', reply: '已切回', conversationId: CONV_A });
+  });
+
+  await check('新建对话：new-chat 会清掉旧绑定，新 id 在 result 里写回', async () => {
+    const task = await client.createTask({ action: 'new-chat', sessionId: 'selftest-conv', timeoutSeconds: 60, clientId: C3 });
+    await sleep(config.limits.minPollIntervalMs + 40);
+    const leased = await client.leaseNext(C3, { ready: true }, { conversationId: CONV_A });
+    assert(leased.task && leased.task.id === task.id, 'new-chat 不要求对话匹配，应直接领取');
+    let status = await client.status();
+    assert(!(status.conversations || []).some((c) => c.session_id === 'selftest-conv'), 'new-chat 后旧绑定应被清除');
+    await client.submitResult(task.id, { clientId: C3, status: 'success', reply: '新对话已就绪', conversationId: CONV_C });
+    status = await client.status();
+    const bound = (status.conversations || []).find((c) => c.session_id === 'selftest-conv');
+    assert(bound && bound.id === CONV_C, `新对话 id 应写回绑定：${JSON.stringify(bound)}`);
+  });
+
+  await bridge.close();
   await check('重启后：queued 保留、leased 重新入队', async () => {
     const dir = path.join(tmpRoot, 'restart');
     const cfg = makeConfig(dir);

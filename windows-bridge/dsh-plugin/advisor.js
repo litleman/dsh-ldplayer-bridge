@@ -256,12 +256,15 @@ async function runInproc({ ctx, exec, phase, payload, timeoutMs }) {
   if (typeof timer.unref === "function") timer.unref();
   let reply = "";
   let failure = null;
-  try {
+  /** 一轮流式调用：只收集正文与失败原因，不在这里做判定。 */
+  const ask = async (maxTokens) => {
+    let text = "";
+    let fail = null;
     const stream = llm.stream({
       provider: route.provider,
       model: route.model,
       ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),
-      maxTokens: 1600,
+      maxTokens,
       messages: [
         systemMessage(systemPrompt(phase), { phase }),
         // 实测：只靠 system 消息时，这条路由上的模型经常不守格式（写成「裁决：可接受」），
@@ -273,17 +276,26 @@ async function runInproc({ ctx, exec, phase, payload, timeoutMs }) {
     for await (const chunk of stream) {
       if (!chunk || typeof chunk !== "object") continue;
       if (chunk.type === "text-delta") {
-        reply += String(chunk.text || "");
+        text += String(chunk.text || "");
         continue;
       }
       if (chunk.type === "finish") {
         const reason = chunk.reason || {};
-        if (reason.kind === "error") failure = reason.failure || { message: "模型返回错误" };
-        else if (reason.kind === "aborted") failure = { code: "ABORTED", message: "调用被取消或超时" };
+        if (reason.kind === "error") fail = reason.failure || { message: "模型返回错误" };
+        else if (reason.kind === "aborted") fail = { code: "ABORTED", message: "调用被取消或超时" };
         continue;
       }
-      if (chunk.type === "error") failure = chunk.failure || chunk;
+      if (chunk.type === "error") fail = chunk.failure || chunk;
     }
+    return { text, fail };
+  };
+  try {
+    // 长评审正文 + 推理模型会把输出预算吃光（实测 maxTokens 1600 时正文一个字都没有，
+    // 且 finish 是正常 stop，不报错）。所以先给足预算，仍为空再放大重试一次。
+    let round = await ask(4096);
+    if (!round.fail && !round.text.trim()) round = await ask(6400);
+    reply = round.text;
+    failure = round.fail;
   } catch (err) {
     failure = failure || err;
   } finally {
@@ -293,6 +305,11 @@ async function runInproc({ ctx, exec, phase, payload, timeoutMs }) {
     const code = failure?.failure?.code || failure?.code || "";
     const message = failure?.failure?.message || failure?.message || "未知错误";
     return { ok: false, reason: `本地模型调用失败：${code ? `${code} ` : ""}${message}`.trim() };
+  }
+  // 空正文不能当「无结论的成功」：那是预算被推理吃掉，属于调用失败，
+  // 必须让它走降级链路（auto 模式会改走雷电桥并在文本里说明原因）。
+  if (!reply.trim()) {
+    return { ok: false, reason: "本地评审返回空文本：模型把输出预算用在了推理上（已放大重试一次）" };
   }
   // 本地模型经常不守格式（写成「裁决：可接受」）。这时补一次极短的格式修复，
   // 只让它输出一行 VERDICT；修复成功要如实标注，不能冒充模型自己写的裁决。

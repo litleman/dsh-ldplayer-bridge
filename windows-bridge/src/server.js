@@ -210,7 +210,7 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
           });
         }
       }
-      const result = store.leaseNext(clientId, heartbeat);
+      const result = store.leaseNext(clientId, heartbeat, { conversationId: param('conv') || '' });
       if (result && result.task) sleep.touch('task_leased');
       return sendJson(res, 200, result);
     }
@@ -234,6 +234,16 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
         completed: body.completed !== false
       });
       if (outcome.error) throw new HttpError(outcome.error.status, outcome.error.code, outcome.error.message, outcome.error.extra);
+      // 会话隔离：脚本回传它实际所在的对话。新建对话（new-chat 或页面自己换会话）
+      // 时这里就把绑定更新掉，下次任务才能被送到正确的地方。
+      const convId = typeof body.conversation_id === 'string' ? body.conversation_id.trim() : '';
+      if (convId && outcome.task) {
+        store.setConversation(outcome.task.session_id, {
+          id: convId,
+          url: typeof body.conversation_url === 'string' ? body.conversation_url.trim() : '',
+          source: body.status === 'success' ? 'result' : 'result_failed'
+        });
+      }
       sleep.touch('task_result');
       return sendJson(res, 200, { ok: true, duplicate: Boolean(outcome.duplicate), task: outcome.task });
     }
@@ -254,6 +264,9 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
         meta: body.meta || null
       });
       if (created.error) throw new HttpError(created.error.status, created.error.code, created.error.message);
+      // 新建对话会换会话：先把旧绑定清掉，否则同一会话的后续任务会被拉回旧对话。
+      // 新对话的 id 由脚本在 result 里回传，届时再写回绑定。
+      if ((created.task.action || 'send') === 'new-chat') store.clearConversation(created.task.session_id);
       return sendJson(res, 201, { ok: true, task: store.get(created.task.id) });
     }
 
@@ -301,6 +314,9 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
       sleeping: sleep.sleeping,
       sleep: sleep.summary(),
       tasks: stats,
+      // 会话隔离：每个 DSH 会话当前绑定的对话（最近更新在前）。
+      conversations: store.listConversations(),
+    page_sessions: store.pageSessions ? [...store.pageSessions.entries()].map(([client_id, session_id]) => ({ client_id, session_id })) : [],
       clients: clients.map((c) => ({
         client_id: c.client_id,
         last_seen_at: c.last_seen_at,

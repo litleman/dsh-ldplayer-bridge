@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DSH GPT Bridge (Via)
 // @namespace    https://local.dsh-bridge/
-// @version      0.8.1
+// @version      0.9.6
 // @description  Connect the ChatGPT page inside Via Browser to the local DeepSeekHarness bridge (polling task queue).
 // @author       DSH Bridge Project
 // @match        https://chatgpt.com/*
@@ -22,9 +22,9 @@
   const BRIDGE_BASE = "__BRIDGE_BASE__";
   const BRIDGE_TOKEN = "__BRIDGE_TOKEN__";
   const CLIENT_ID = "__CLIENT_ID__";
-const SCRIPT_VERSION = "0.8.1";
+const SCRIPT_VERSION = "0.9.6";
 // 版本号不足以标识字节（0.7.0 曾对应多个不同构建），补一个构建标识，随探测结果与失败信息一起出来。
-const SCRIPT_BUILD = "2026-12-01T18:46+08-775593c2";
+const SCRIPT_BUILD = "2026-12-03T23:49+08-c734605a";
 
   const POLL_INTERVAL_MS = 1800;
   const REQUEST_TIMEOUT_MS = 12000;
@@ -99,6 +99,9 @@ const PENDING_SCHEMA = 2;
   };
   let enabled = store.get(STATE_KEY, true) !== false;
   let pollTimer = null;
+// 会话隔离：页面属于别的会话时不要疯狂排 new-chat 任务。
+const NEW_CHAT_MIN_GAP_MS = 8000;
+let lastNewChatAt = 0;
   // 休眠标记：Bridge 说了 {action:'sleep'} 之后置 true 并导航到休眠页。
   // 只存在内存里（不写 store），唤醒时页面重新加载，自然回到 false。
   let sleeping = false;
@@ -125,6 +128,12 @@ const PENDING_SCHEMA = 2;
   }
 
   function request(method, path, body) {
+    // 会话隔离：任何结果回传都带上"我实际所在的对话"，Bridge 用它在任务之间
+    // 记住每个 DSH 会话的对话；新建对话（含上下文满了自动新建）时这个值会变，
+    // 绑定就随之更新，下一次任务不会被送进旧对话。
+    if (method === "POST" && /\/result$/.test(path) && body && typeof body === "object" && body.conversation_id === undefined) {
+      body = { ...body, conversation_id: conversationId() || "", conversation_url: location.pathname || "" };
+    }
     return new Promise((resolve, reject) => {
       if (typeof GM_xmlhttpRequest !== "function") {
         reject(new Error("Via 未提供 GM_xmlhttpRequest；检查脚本授权。"));
@@ -332,7 +341,17 @@ const PENDING_SCHEMA = 2;
     }
   }
 
-  function nodeText(node) {
+  // 轮次计数：新版页面把每一轮包在 [data-testid="conversation-turn-N"] 里，
+// 比 data-message-author-role='user' 更稳定（某些布局取不到用户气泡，2026-12-03 实测 ask 为空）。
+function turns() {
+  try {
+    return [...document.querySelectorAll("[data-testid^='conversation-turn-']")];
+  } catch (_) {
+    return [];
+  }
+}
+
+function nodeText(node) {
     if (!node) return "";
     const clone = node.cloneNode(true);
     clone.querySelectorAll("button, nav, style, script, [class*='sr-only'], [aria-hidden='true']").forEach((el) => el.remove());
@@ -343,6 +362,17 @@ const PENDING_SCHEMA = 2;
   function lastNode() {
     const nodes = assistantNodes();
     return nodes.length ? nodes[nodes.length - 1] : null;
+  }
+
+  /**
+   * 页面上最后一条用户气泡的正文。
+   * 2026-12-03 实测：两个会话共用同一个 ChatGPT 页面时，另一条提问的回复可能先落地，
+   * 于是「本轮」拿到的是别人的答案（把 memo 项目的 NO-GO 评审当成了自己交付的评审）。
+   * 归属校验：只有当最后一问仍然是我们发出去的那条时，新出现的助手节点才算本轮回复。
+   */
+  function lastUserPromptText() {
+    const nodes = [...document.querySelectorAll("[data-message-author-role='user']")];
+    return nodes.length ? nodeText(nodes[nodes.length - 1]) : "";
   }
 
   function lastText() {
@@ -649,6 +679,7 @@ const PENDING_SCHEMA = 2;
       userKeys: userKeys(),
       userCount: userBubbles(),
       assistantCount: assistantNodes().length,
+      turnCount: turns().length,
       assistantIds: assistantIds(),
       assistantTexts: assistantTexts(),
       lastId: last ? (last.getAttribute("data-message-id") || "") : "",
@@ -862,7 +893,10 @@ const PENDING_SCHEMA = 2;
         stalled.code = "sent-but-unattributed";
         throw stalled;
       }
-      const node = replyNodeForNewTurn(base) || lastNode();
+      // 最强判据优先：跟着"发送后新出现的用户气泡"走的那条助手节点就是本轮回复。
+      // 它不依赖正文是否与历史不同——同一会话里回答两次「收到」时，正文判新会失败（实测 2026-12-03）。
+      const anchoredNode = replyNodeForNewTurn(base);
+      const node = anchoredNode || lastNode();
       const current = nodeText(node);
       const currentId = node ? (node.getAttribute("data-message-id") || "") : "";
       // 回声判据：页面刚重载/刚唤醒时，新助手节点可能还没挂上，此时 lastNode() 会拿到
@@ -880,6 +914,19 @@ const PENDING_SCHEMA = 2;
         previous = "";
         stableSince = 0;
         continue;
+      }
+      // 归属校验：页面上的最后一问必须仍然是本轮提问，否则新出现的助手节点是别人的答案。
+      // 2026-12-03 实测：两个会话共用同一个页面时，另一项目的回复先落地，被当成了本轮的评审结果。
+      // 不满足就继续等，等到超时按"未归因"失败——绝不回传别人的内容。
+      const sentHead = sentFlat.slice(0, 24);
+      if (sentHead) {
+        const lastAsk = flat(lastUserPromptText());
+        // 取不到用户气泡时 lastAsk 为空：不能无限等，交给轮次/新节点判据把关。
+        if (lastAsk && !lastAsk.startsWith(sentHead)) {
+          previous = "";
+          stableSince = 0;
+          continue;
+        }
       }
       // 身份判据：优先 data-message-id；该属性缺失时（新版页面实测为空），
       // 退回"节点序号 >= 发送前节点数"——发送前 baseline 为 0 时任何节点都算新。
@@ -909,7 +956,12 @@ const PENDING_SCHEMA = 2;
       // 且虚拟列表把 6 条卸载成 4 条（序号判据失效），长回答因此被拖到 180 秒超时后丢弃。
       const knownTexts = base.assistantTexts || [];
       const textIsNew = Boolean(current) && current !== base.lastText && !knownTexts.includes(current);
-      const idIsNew = (currentId && !baselineIds.has(currentId)) || (textIsNew && sawGeneration);
+      // 新对话里发出的第一条：发送前页面上一个助手节点都没有，此时任何助手节点都只可能是本轮产生的，
+      // 不需要再要求"看见过生成中"（短回答 2 个字时生成态一闪而过，实测会因此被误判成未归因）。
+      const freshThread = baselineCount === 0 && !knownTexts.length;
+      // 轮次变多 = 页面多了一轮问答；用户气泡选择器失效时这是唯一可用的新证据。
+      const turnGrew = turns().length > Number(base.turnCount || 0);
+      const idIsNew = Boolean(anchoredNode) || freshThread || (turnGrew && Boolean(current)) || (currentId && !baselineIds.has(currentId)) || (textIsNew && sawGeneration);
       if (!idIsNew) {
         // 文本快照单独不可靠：页面虚拟化时旧回答会在我取快照之后才重新挂载，
         // 长回答尤其明显（2026-11-24：顾问的技术答案被上一轮 NO-GO 评审顶替）。
@@ -957,6 +1009,9 @@ const PENDING_SCHEMA = 2;
     if (raced) return raced;
     const diag = JSON.stringify({
       url: location.pathname,
+      ask: String(lastUserPromptText() || '').replace(/\s+/g, ' ').trim().slice(0, 24),
+      sent: String((opts && opts.sentText) || '').replace(/\s+/g, ' ').trim().slice(0, 24),
+      cur: String(lastText() || '').replace(/\s+/g, ' ').trim().slice(0, 24),
       assistants: assistantNodes().length,
       baseline: baselineCount,
       saw_new: sawNew,
@@ -1019,8 +1074,11 @@ const PENDING_SCHEMA = 2;
       setStatus("领取任务 " + task.id + "，正在新建对话…");
       try {
         const path = await startNewChat(false, task);
+        const newId = (/\/(?:g\/[^/]+\/)?c\/([0-9a-fA-F-]{8,})/.exec(path || "") || [])[1] || conversationId() || "";
         await request("POST", "/v1/tasks/" + encodeURIComponent(task.id) + "/result", {
-          client_id: CLIENT_ID, status: "success", reply: "新对话已就绪：" + path, completed: true
+          client_id: CLIENT_ID, status: "success", reply: "新对话已就绪：" + path, completed: true,
+          // 新建对话就是换了会话：显式上报新 id，Bridge 在这里更新会话绑定。
+          conversation_id: newId, conversation_url: path || ""
         });
         setStatus("任务 " + task.id + "：新对话已就绪。");
       } catch (err) {
@@ -1088,9 +1146,42 @@ const PENDING_SCHEMA = 2;
     if (!enabled || busy || document.visibilityState === "prerender") return;
     busy = true;
     try {
-      const data = await request("GET", "/v1/tasks/next?client_id=" + encodeURIComponent(CLIENT_ID) + "&" + pageState());
+      const data = await request("GET", "/v1/tasks/next?client_id=" + encodeURIComponent(CLIENT_ID) + "&conv=" + encodeURIComponent(conversationId() || "") + "&" + pageState());
       if (data.action === "sleep" && data.sleep_url) {
         enterSleep(data.sleep_url);
+        return;
+      }
+      // 会话隔离：队首任务属于另一个会话的对话时，先跳回去再领任务，
+      // 绝不把提问塞进别人正在聊的对话里。
+      // 页面当前对话属于别的会话：新建一个对话，等 bridge 把归属改到本会话后再领取任务。
+      // 项目里的新对话 URL 常常还停在 /g/<id>/project（拿不到 /c/<id>），所以不按 URL 切。
+      if (data.switch_conversation) {
+        const target = data.switch_conversation;
+        if (target.mode === "new-chat") {
+          const now = Date.now();
+          if (now - lastNewChatAt < NEW_CHAT_MIN_GAP_MS) return;
+          lastNewChatAt = now;
+          setStatus("页面属于其他会话：先新建对话再执行…");
+          try {
+            await request("POST", "/v1/tasks", {
+              action: "new-chat",
+              session_id: target.session_id || "",
+              client_id: CLIENT_ID
+            });
+          } catch (err) {
+            setStatus("新建对话任务提交失败：" + String((err && err.message) || err).slice(0, 40), true);
+          }
+          return;
+        }
+        if (target.id) {
+          setStatus("任务 " + (target.task_id || "") + " 属于另一个会话：切回它绑定过的对话…");
+          try {
+            location.replace(target.url || "/c/" + target.id);
+          } catch (_) {
+            setStatus("切换对话失败：请手动打开 " + (target.url || target.id), true);
+          }
+          return;
+        }
         return;
       }
       if (data.task) {

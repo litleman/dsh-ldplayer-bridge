@@ -28,6 +28,11 @@ export class TaskStore {
     this.seq = 0;
     this.tasks = new Map(); // id -> task
     this.clients = new Map(); // client_id -> client record
+    // 会话隔离：session_id -> { id, url, updated_at }。同一个 Via 页面会被多个 DSH
+    // 会话共用，如果不记"这个会话上次在哪个对话里"，任务就会被塞进别人的对话里。
+    this.conversations = new Map();
+    // 页面当前对话属于哪个 DSH 会话。null = 还没归属（兼容旧行为：任何会话都能用当前页面）。
+    this.pageSessions = new Map();
     this.saveTimer = null;
     this.saveChain = Promise.resolve();
     this.startedAt = nowIso();
@@ -46,6 +51,12 @@ export class TaskStore {
       }
       for (const client of snapshot.clients || []) {
         if (client && client.client_id) this.clients.set(client.client_id, client);
+      }
+      for (const conv of snapshot.conversations || []) {
+        if (conv && conv.session_id) this.conversations.set(conv.session_id, conv);
+      }
+      for (const entry of snapshot.page_sessions || []) {
+        if (entry && entry.client_id) this.pageSessions.set(entry.client_id, entry.session_id || null);
       }
       const recovered = this._requeueUnfinished('bridge_restarted');
       this.log('info', 'state_loaded', { tasks: this.tasks.size, clients: this.clients.size, requeued: recovered });
@@ -98,7 +109,9 @@ export class TaskStore {
       saved_at: nowIso(),
       seq: this.seq,
       tasks: [...this.tasks.values()],
-      clients: [...this.clients.values()]
+      clients: [...this.clients.values()],
+      conversations: [...this.conversations.values()],
+      page_sessions: [...this.pageSessions.entries()].map(([client_id, session_id]) => ({ client_id, session_id }))
     };
     const data = `${JSON.stringify(snapshot, null, 2)}\n`;
     this.saveChain = this.saveChain
@@ -202,19 +215,125 @@ export class TaskStore {
     for (const task of finished.slice(0, excess)) this.tasks.delete(task.id);
   }
 
+  // ---------- conversations (会话隔离) ----------
+
+  /**
+   * 取某个 DSH 会话上次所在对话。没有记录时返回 null：这时候沿用页面当前对话，
+   * 第一次使用不会强行跳转，行为与旧版一致。
+   */
+  conversationFor(sessionId) {
+    const record = this.conversations.get(String(sessionId || ''));
+    return record && record.id ? record : null;
+  }
+
+  /**
+   * 记录会话所在对话。只在真的变化时落盘：心跳每次都会带 conv，
+   * 不做去重会变成每 1.8 秒写一次状态文件。
+   */
+  setConversation(sessionId, { id, url = '', source = 'page' }) {
+    const key = String(sessionId || '');
+    const convId = String(id || '').trim();
+    if (!key || !convId) return { ok: false, reason: 'missing' };
+    const before = this.conversations.get(key) || null;
+    const nextUrl = String(url || '').trim() || (convId.startsWith('c-') || convId.startsWith('p-') ? '' : `/c/${convId}`);
+    if (before && before.id === convId && before.url === nextUrl) return { ok: true, changed: false, conversation: before };
+    const record = { session_id: key, id: convId, url: nextUrl, source, updated_at: nowIso() };
+    this.conversations.set(key, record);
+    this.scheduleSave();
+    this.log('info', before ? 'conversation_changed' : 'conversation_bound', {
+      session_id: key,
+      from: before ? before.id : null,
+      to: convId,
+      source
+    });
+    return { ok: true, changed: true, conversation: record };
+  }
+
+  clearConversation(sessionId) {
+    const key = String(sessionId || '');
+    if (!this.conversations.delete(key)) return { ok: true, cleared: false };
+    this.scheduleSave();
+    this.log('info', 'conversation_cleared', { session_id: key });
+    return { ok: true, cleared: true };
+  }
+
+  // 记录"页面当前这份对话是谁的"。任务成功后由 submitResult 更新，
+  // 之后别的会话的任务会被先要求新建对话，从根本上避免两个会话共用一份上下文。
+  setPageSession(clientId, sessionId) {
+    const client = String(clientId || '');
+    const key = String(sessionId || '') || null;
+    if (!client) return { ok: false, reason: 'missing-client' };
+    const before = this.pageSessions.get(client) || null;
+    if (before === key) return { ok: true, changed: false, page_session: key };
+    this.pageSessions.set(client, key);
+    this.scheduleSave();
+    this.log('info', 'page_session_changed', { from: before, to: key });
+    return { ok: true, changed: true, page_session: key };
+  }
+
+  listConversations() {
+    return [...this.conversations.values()].sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+  }
+
   // ---------- leasing ----------
 
-  leaseNext(clientId, heartbeat = {}) {
+  leaseNext(clientId, heartbeat = {}, options = {}) {
     this.touchClient(clientId, heartbeat);
     this.sweep();
     const now = Date.now();
-    const candidate = [...this.tasks.values()]
+    const pageConv = String((options && options.conversationId) || '').trim();
+    const queue = [...this.tasks.values()]
       .filter((t) => t.status === 'queued')
       .filter((t) => !t.target_client || t.target_client === clientId)
       .filter((t) => Date.parse(t.deadline_at) > now)
-      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))[0];
+      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
 
-    if (!candidate) return { task: null };
+    // 会话隔离：任务只能发给"页面当前对话属于它自己"的会话。
+    // new-chat 例外（它本来就要新建对话）；页面还没有归属（null）时沿用当前页面（兼容旧行为）。
+    //
+    // 为什么用"页面归属会话"而不是对话 URL：ChatGPT 项目里的新对话 URL 仍停在 /g/<id>/project，
+    // 拿不到 /c/<id>（2026-12-03 实测），所以以"这个页面当前是谁的对话"为准，
+    // 会话一换就强制新建对话，比 URL 比对更可靠，也不依赖页面结构。
+    const fits = (t) => {
+      if ((t.action || 'send') === 'new-chat') return true;
+      const conv = this.conversationFor(t.session_id);
+      if (conv && pageConv) return conv.id === pageConv;
+      // 明确指定了目标客户端的任务：调用方已经接受"就用这个页面"，不再被页面归属拦下。
+      if (t.target_client && t.target_client === clientId) return true;
+      const pageSession = this.pageSessions.get(clientId) || null;
+      return !pageSession || pageSession === String(t.session_id || '');
+    };
+    const candidate = queue.find(fits) || null;
+
+    if (!candidate) {
+      // 队列里有任务，但页面属于别的会话：先让脚本新建一个对话，下一轮再领。
+      const blocked = queue.find((t) => (t.action || 'send') !== 'new-chat');
+      if (blocked) {
+        const conv = this.conversationFor(blocked.session_id);
+        if (conv && conv.id) {
+          return {
+            task: null,
+            switch_conversation: {
+              task_id: blocked.id,
+              session_id: blocked.session_id,
+              id: conv.id,
+              url: conv.url || `/c/${conv.id}`,
+              note: '页面停在其他会话的对话里：先跳回本会话绑定过的对话，再领取任务。'
+            }
+          };
+        }
+        return {
+          task: null,
+          switch_conversation: {
+            mode: 'new-chat',
+            task_id: blocked.id,
+            session_id: blocked.session_id,
+            note: '页面当前对话属于其他会话：先新建对话，再领取任务。'
+          }
+        };
+      }
+      return { task: null };
+    }
 
     candidate.status = 'leased';
     candidate.client_id = clientId;
@@ -237,6 +356,7 @@ export class TaskStore {
         action: candidate.action || 'send',
         text: candidate.text,
         session_id: candidate.session_id,
+        conversation_id: (this.conversationFor(candidate.session_id) || {}).id || '',
         created_at: candidate.created_at,
         timeout_seconds: candidate.timeout_seconds
       }
@@ -302,6 +422,8 @@ export class TaskStore {
       task.status = 'failed';
       task.error = String(error || '客户端报告未知错误。').slice(0, 2000);
     }
+    // 这份对话现在归这个会话：即使任务失败，页面也确实停在了它的对话里。
+    if (task.session_id && (clientId || task.client_id)) this.setPageSession(clientId || task.client_id, task.session_id);
     this.scheduleSave();
     this.log('info', 'task_result', {
       task_id: task.id,

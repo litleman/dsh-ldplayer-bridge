@@ -119,6 +119,27 @@ Via 端脚本有两种安装方式（二选一）：
 
 ⚠️ 两条硬约束：休眠不改变任务队列语义（不会把未确认投递的任务重新入队），自愈只补链路、不自动重启 Bridge、不自动重发。
 
+## 6.6 会话隔离（多个 DSH 会话共用一个页面）
+
+同一个 Via 页面被多个 DSH 会话共用时，任务虽然是串行的，但**对话是共享的**——不隔离就会出现「A 会话的提问落进 B 会话的对话里、回复也是 B 的」。Bridge 用两层状态把对话绑到会话上：
+
+- `conversations`：`session_id → { id, url, updated_at }`。任务成功回传时由 Via 脚本附带 `conversation_id`（`/c/<id>` 或项目页路径）写入；`action:"new-chat"` 会先清掉旧绑定，新对话 id 在结果里回写——**上下文满了自动新建对话时绑定自动跟着更新**。
+- `page_sessions`：`client_id → session_id`，表示「这个页面当前这份对话是谁的」。任务成功后更新。
+
+领取任务时的判定（`src/store.js` 的 `leaseNext`）：
+
+| 情形 | 行为 |
+| --- | --- |
+| 任务属于本会话绑定的对话 | 直接领取 |
+| 页面停在别的对话，且本会话有绑定 | 返回 `switch_conversation{id,url}`，脚本先跳回再领 |
+| 页面属于别的会话、本会话还没有绑定 | 返回 `switch_conversation{mode:"new-chat"}`，脚本先排一个 `new-chat` 任务（8 秒一次，避免狂刷） |
+| 任务明确指定了 `target_client` | 放行（调用方已经接受用这个页面） |
+| `action:"new-chat"` | 放行（它本来就要新建对话） |
+
+ChatGPT 项目里的新对话 URL 常常还停在 `/g/<id>/project`（拿不到 `/c/<id>`），所以隔离以「页面归属 + 新建对话」为准，不依赖 URL 比对。
+
+自测：`node scripts/selftest.js` 里的「会话绑定 / 会话隔离 / 新建对话清绑定并写回新 id」三项覆盖上述行为。
+
 ## 7. Via 脚本的两处关键细节
 
 1. **GM_* 只能 `typeof` 探测后再调用**。Via 未 grant 的 `GM_getValue/GM_setValue/GM_registerMenuCommand` 是未声明标识符，裸引用会抛 `ReferenceError` 直接终止整个脚本——表现为「脚本装了、页面没面板、Bridge 收不到心跳」。
