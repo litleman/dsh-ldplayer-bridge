@@ -62,8 +62,8 @@ const DEFAULTS = {
   // 也会让"执行完成 → 送审"的节奏依赖人记得手动关。关掉是可见状态（胶囊变灰），不是静默放行；
   // 回执写进状态，供 advisor_gate / scripts/gate.mjs 判断能不能重开。
   autoCloseOnGo: true,
-  // 执行完成后自动重开只对 auto 模式生效（用户主动选择）；默认 manual：必须人工重开。
-  gateModeDefault: 'manual',
+  // 执行完成后自动重开只对 auto 模式生效（用户主动选择）；默认 manual 不必配在 DEFAULTS：
+  // 新会话的 autoMode 初始化就叫 'manual'（见 stateOf），这里不保留一个没人读的配置项。
   deliveryReminder: true,
   // 一次 GO 授权的有效期与用量上限：GO 批的是「这一批活」，不是永久通行证（对抗评审 HIGH-1/MED-7）。
   grantTtlMs: 30 * 60 * 1000,
@@ -1474,6 +1474,9 @@ async function reviewLocked(ctx, exec, sessionId, state, phase, message) {
   }
   // 拿到有效结论：故障计数清零。先落 verdict，后面「GO 自动关开关」要读它（v15）。
   state.verdict = verdict || state.verdict
+  // v15：送审落地了，「该送审了」这个提醒就消费掉——否则 auto 模式重开过一次之后，
+  // reviewDue 会一直挂着，advisor_state 里永远是 true，提醒变成噪音。
+  state.reviewDue = false
   state.bridgeFaults = 0
   state.protocolFaults = 0
   state.faultStreak = 0
@@ -1683,7 +1686,11 @@ const READ_ONLY = new Set([
 
 // 交付阶段允许的「状态类」工具白名单：它们不碰文件，但也**不能**被泛化——
 // 只有明确列在这里的才跳过 deliveryTarget 的路径校验，其余无路径工具继续失败关闭。
+// 交付阶段放行的「状态类」工具：不写文件、只改会话状态。
+// 注意这里的名单被 v113 测试钉死为「只有 update_goal，不许泛化」——所以 v15 的开关工具
+// 不塞进这个集合，而是单列 GATE_STATE_TOOLS（它也写不了文件，只改开关状态）。
 const DELIVERY_STATE_TOOLS = new Set(['update_goal'])
+const GATE_STATE_TOOLS = new Set(['advisor_gate'])
 
 function isReadOnly(name) {
   return READ_ONLY.has(name)
@@ -2024,29 +2031,33 @@ export function apply(ctx, rawConfig = {}) {
     if (!name) return next()
     const sessionId = sessionOf(exec)
     const state = stateOf(sessionId)
-    if (!state.enabled) return next()
     if (isReadOnly(name)) return next()
-    const currentVersion = await contentVersion({ maxAgeMs: 0 })
-    state.version = currentVersion
-    // GIT-A：阶段化门禁——拦不拦由 phase 决定，不由开关决定。
+    // v15（2026-12-03 审核）：交付阶段的只读白名单**不能跟着开关一起失效**。
+    // GO 自动关开关之后 state.enabled 是 false，而 delivering 阶段本来就只读；
+    // 这段判定必须放在 `!state.enabled` 之前，否则「自动关开关」等于顺手放开写入
+    // （原来 enabled=true 时靠阶段判定拦住，关掉开关反而绕过）。
     const phase = String(state.phase || 'idle')
-    const enforcing = phase === 'executing' || phase === 'revising'
-    if (!enforcing) {
-      if (phase === 'delivering') {
-        if (!DELIVERY_STATE_TOOLS.has(name)) {
-          const target = deliveryTarget(paramsOfExec(exec))
-          if (!target.ok) {
-            await log(`host:tool-blocked session=${sessionId} tool=${name} reason=delivery-${target.why}`)
-            const why = target.why === 'no-file-target'
-              ? '该工具不涉及文件写入，但不在交付阶段的放行白名单内'
-              : `目标被拒（${target.why}）`
-            return {
-              kind: 'deny',
-              reason: `交付阶段只允许写 docs/、gpt-notes/、deliverables/*.zip、audit/，以及白名单内的状态类工具；${why}。`,
-            }
+    if (phase === 'delivering') {
+      if (!DELIVERY_STATE_TOOLS.has(name) && !GATE_STATE_TOOLS.has(name)) {
+        const target = deliveryTarget(paramsOfExec(exec))
+        if (!target.ok) {
+          await log(`host:tool-blocked session=${sessionId} tool=${name} reason=delivery-${target.why}`)
+          const why = target.why === 'no-file-target'
+            ? '该工具不涉及文件写入，但不在交付阶段的放行白名单内'
+            : `目标被拒（${target.why}）`
+          return {
+            kind: 'deny',
+            reason: `交付阶段只允许写 docs/、gpt-notes/、deliverables/*.zip、audit/，以及白名单内的状态类工具；${why}。`,
           }
         }
       }
+    }
+    if (!state.enabled) return next()
+    const currentVersion = await contentVersion({ maxAgeMs: 0 })
+    state.version = currentVersion
+    // GIT-A：阶段化门禁——拦不拦由 phase 决定，不由开关决定。
+    const enforcing = phase === 'executing' || phase === 'revising'
+    if (!enforcing) {
       state.advisory = { at: Date.now(), tool: name, reason: 'phase-advisory', why: phase, text: '' }
       await log(`advisor:advisory session=${sessionId} tool=${name} phase=${phase} mode=record-only`)
       journalAppend(state, { toolName: name, params: paramsOfExec(exec), versionBefore: currentVersion, purpose: 'advisory' })
@@ -2156,6 +2167,19 @@ export function apply(ctx, rawConfig = {}) {
         const sessionId = sessionOf({ agent: payload?.agent || payload })
         const state = stateOf(sessionId)
         if (!state.enabled) return decision
+        // v15：auto 模式执行完成后由脚本重开开关时置了 reviewDue，这里消费一次：
+        // 提醒助手立刻送审，然后把标清掉（一次性，避免每步都灌同样的话）。
+        if (state.reviewDue) {
+          state.reviewDue = false
+          const note = [
+            '【顾问开关】本轮执行已完成，开关已按 auto 模式重开——现在立刻调用 advisor_review',
+            '把本轮结果送审；送审前不要继续扩大改动范围。',
+          ].join('')
+          return {
+            ...decision,
+            messages: [...decision.messages, userMessage({ text: note, source: { kind: 'advisor-gate-review-due' } })],
+          }
+        }
         // v12 软提醒：还没有 plan GO 时，不改动本身是否被封（不拦），
         // 但每 10 分钟提醒一次"当前改动应服务于修订计划/补证据"。
         if (!state.grant && state.phase !== 'executing' && state.phase !== 'revising') {

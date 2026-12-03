@@ -67,12 +67,13 @@ advisor_plan
 | 2 | 有回执且 `by === 'go-autoclose'`（人工关掉的不会被自动重开） | `no-receipt` / `not-auto-closed` |
 | 3 | `receipt.generation === generation`（关闭后状态没被改过） | `state-changed` |
 | 4 | 调用方声明 `done=true` | `not-done` |
-| 5 | `journalCount` 等于当前写入日志条数（证明执行确实发生过） | `journal-mismatch` |
+| 5 | 必须**显式**给出 `journalCount`，且等于当前写入日志条数（证明执行确实发生过；不传一律拒绝，不允许"省略就等于当前值"） | `journal-missing` / `journal-mismatch` |
 | 6 | journal 非空 | `no-execution-evidence` |
-| 7 | 模式是 `auto`（manual 由人重开） | `manual-mode` |
+| 7 | 模式是 `auto`（manual 由人重开；**没有 `actor=user` 后门**，人工重开走 GUI 的 `/toggle`） | `manual-mode` |
 
 成功后：`enabled=true`、清回执、写 `lastReopen{by,at}`；若 `phase` 还是 `executing`/`revising`，
-返回 `reviewDue=true` 与提示 `next: 立刻调用 advisor_review …`。
+返回 `reviewDue=true` 与提示 `next: 立刻调用 advisor_review …`。`reviewDue` 会在下一次
+`agent/pre-step` 被**消费一次**（追加一条"立刻送审"提醒后清零），不会一直挂着。
 
 ### 切模式（`setGateMode`）
 
@@ -123,4 +124,11 @@ node scripts/gate.mjs mode --url ... --session ... --mode auto --user-confirmed
 - **没有守护进程**：没人轮询、没人定时重开；所有动作都由「GO」「执行完成」「用户点一下」这三个事件触发。
 - **关掉 auto 就是关掉自动重开**：`advisor_gate action=mode mode=manual` 不需要确认（回到默认态）。
 - **执行期间没有送审提醒**：开关关着时 `agent/pre-step` 的「还没对当前版本做交付验收」提醒不会出现（`enabled` 为假时它整体静默）。
-  auto 模式的 `reviewDue` 提示来自 `gate` 回执与脚本输出；manual 模式靠"人重开开关"这个动作本身记住这件事。
+  auto 模式的 `reviewDue` 提示来自 `gate` 回执、脚本输出，以及在开关重开后由 `agent/pre-step` 消费一次。
+- **交付阶段的只读纪律与开关解耦**：GO 自动关开关之后 `enabled` 是 false，但 `phase === 'delivering'` 的
+  写入白名单照样生效（`pre-execute` 先判交付阶段、再判开关）。否则"自动关开关"会顺手放开交付阶段的写入，
+  这是审核时修掉的真实回归。例外：`advisor_gate` 本身不写文件，交付阶段放行（auto 模式要能在这一阶段重开开关）。
+- **开关的开关只有两个可信来源**：GUI 的 `/toggle`（真用户手势）与 `advisor_gate`/`gate.mjs`（条件校验）；
+  `actor` 字段只用于回执留痕，不参与"算不算人工"的判定。
+- **`/toggle` 不做条件校验**：它被设计成人工出口，只做 nonce 校验；这与 `/override` 一样属于"低成本伪造可挡、
+  现场身份不可证"的已知边界（见设计文档第 12 节），不要把它当安全边界。

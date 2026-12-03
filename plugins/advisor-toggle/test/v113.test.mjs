@@ -49,7 +49,11 @@ test('deliveryTarget：无路径返回 no-file-target（不再冒充 no-target�
 test('源码结构：delivering 分支跳过状态白名单，但文件写入仍过 deliveryTarget', async () => {
   const { readFileSync } = await import('node:fs')
   const src = readFileSync(join(HERE, '..', 'index.js'), 'utf8')
-  assert.match(src, /if \(!DELIVERY_STATE_TOOLS\.has\(name\)\)\s*\{\s*const target = deliveryTarget\(/, '状态白名单必须先于路径校验')
+  assert.match(
+    src,
+    /if \(!DELIVERY_STATE_TOOLS\.has\(name\)(?:\s*&&\s*!GATE_STATE_TOOLS\.has\(name\))?\)\s*\{\s*const target = deliveryTarget\(/,
+    '状态白名单必须先于路径校验',
+  )
   assert.match(src, /'该工具不涉及文件写入，但不在交付阶段的放行白名单内'/, '无路径工具的文案不能误导成路径非法')
   assert.doesNotMatch(src, /本次目标被拒（\$\{target\.why\}）/, '旧文案已替换')
 })

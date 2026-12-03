@@ -154,7 +154,16 @@ export function openGate(state, { actor = 'assistant', done = false, journalCoun
     return { ok: false, code: 'not-done', reason: '调用方没有声明「执行已完成」（done=true），不自动重开' }
   }
   const journalNow = journalCountOf(state)
-  const expectJournal = journalCount === null || journalCount === undefined ? journalNow : Number(journalCount)
+  // v15 审核修正：以前允许 journalCount 省略、省略就等于「当前条数」，于是这道
+  // 「执行确实发生过」的证据校验形同虚设（调用方什么都不传也能过）。现在必须显式给。
+  if (journalCount === null || journalCount === undefined) {
+    return {
+      ok: false,
+      code: 'journal-missing',
+      reason: `没有提供写入日志条数（当前是 ${journalNow}）：拿不到「执行确实发生过」的证据，拒绝重开`,
+    }
+  }
+  const expectJournal = Number(journalCount)
   if (!Number.isFinite(expectJournal) || expectJournal !== journalNow) {
     return {
       ok: false,
@@ -165,7 +174,10 @@ export function openGate(state, { actor = 'assistant', done = false, journalCoun
   if (journalNow < 1) {
     return { ok: false, code: 'no-execution-evidence', reason: '本批还没有任何被记录的改动（journal 为空），不认为"执行完成"' }
   }
-  if (actor !== 'user' && gateMode(state) !== 'auto') {
+  // v15 审核修正：删掉「actor === 'user' 可以绕过 manual 模式」后门。
+  // 人工重开走 GUI 的 /toggle（那是真的用户手势）；工具/脚本/HTTP 一律按模式判定，
+  // 别让一个可以随便填的字段决定"算不算人工"。
+  if (gateMode(state) !== 'auto') {
     return {
       ok: false,
       code: 'manual-mode',

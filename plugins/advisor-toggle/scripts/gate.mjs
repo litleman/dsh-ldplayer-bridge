@@ -188,6 +188,13 @@ function describe(action) {
 }
 
 main().catch((error) => {
+  // v15 审核修正：以前这里把 GateFail 也当普通异常，一律 exit(1) + code:'error'，
+  // 于是文档里写的「2=用法错 / 3=预检拒绝」从来没生效过。现在按 failCode 走。
+  if (error instanceof GateFail) {
+    process.stdout.write(`${JSON.stringify(error.payload)}\n`)
+    process.exitCode = error.failCode
+    return
+  }
   process.stdout.write(`${JSON.stringify({ ok: false, code: 'error', reason: String((error && error.message) || error) })}\n`)
-  process.exit(EXIT_REJECTED)
+  process.exitCode = EXIT_REJECTED
 })
