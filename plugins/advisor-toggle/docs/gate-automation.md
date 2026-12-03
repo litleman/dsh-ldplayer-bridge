@@ -122,3 +122,5 @@ node scripts/gate.mjs mode --url ... --session ... --mode auto --user-confirmed
 - **auto 模式不替你送审**：脚本只负责打开开关 + 置 `reviewDue`，评审正文必须由助手在下一轮用 `advisor_review` 发起（脚本编不出评审结论）。
 - **没有守护进程**：没人轮询、没人定时重开；所有动作都由「GO」「执行完成」「用户点一下」这三个事件触发。
 - **关掉 auto 就是关掉自动重开**：`advisor_gate action=mode mode=manual` 不需要确认（回到默认态）。
+- **执行期间没有送审提醒**：开关关着时 `agent/pre-step` 的「还没对当前版本做交付验收」提醒不会出现（`enabled` 为假时它整体静默）。
+  auto 模式的 `reviewDue` 提示来自 `gate` 回执与脚本输出；manual 模式靠"人重开开关"这个动作本身记住这件事。
