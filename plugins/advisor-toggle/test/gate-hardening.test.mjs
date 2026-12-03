@@ -125,6 +125,31 @@ test('v15：journalCount 对得上才放行，并置 reviewDue', () => {
   assert.equal(state.reviewDue, true)
 })
 
+// —— 4) auto 重开后的「该送审了」提醒只消费一次 ——
+test('v15：reviewDue 在 pre-step 被消费一次并清零', async () => {
+  const { ctx, handlers } = fakeCtx()
+  mod.apply(ctx, {})
+  const handler = handlers.get('agent/pre-step')
+  assert.ok(handler, 'pre-step 监听器必须注册')
+
+  const sessionId = 'gate-harden-review-due'
+  const state = stateOf(sessionId)
+  state.enabled = true
+  state.phase = 'executing'
+  state.reviewDue = true
+  const payload = { agent: { session: { id: sessionId }, id: sessionId } }
+  const next = async () => ({ kind: 'enter', messages: [] })
+
+  const first = await handler(payload, next)
+  const texts = (first?.messages || []).map((m) => (m.content || []).map((c) => c.text || '').join('')).join('\n')
+  assert.match(texts, /advisor_review/, '重开开关之后必须提醒送审')
+  assert.equal(state.reviewDue, false, '提醒只消费一次，标要清掉')
+
+  const second = await handler(payload, next)
+  const texts2 = (second?.messages || []).map((m) => (m.content || []).map((c) => c.text || '').join('')).join('\n')
+  assert.ok(!/advisor_review.*送审/.test(texts2), '第二次不应再重复同一条提醒')
+})
+
 // —— 3) 脚本退出码：预检拒绝必须是 3，而不是 1 ——
 test('gate.mjs：用法/预检拒绝返回退出码 3（请求未发出）', () => {
   const script = fileURLToPath(new URL('../scripts/gate.mjs', import.meta.url))
