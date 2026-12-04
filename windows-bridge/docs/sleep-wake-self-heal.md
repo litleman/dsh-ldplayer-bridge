@@ -184,3 +184,5 @@
 | 无客户端（全新部署） | ✅ 立即 `already_awake`，不阻塞（selftest 26/26 依赖此条） |
 | token 轮换 | ✅ 旧 401 / 新 200 / 6 并发 200 / 非法 JSON 不崩 |
 | state.json 写入遇锁 | ✅ 退避重试；`state_save_failed` 未再复现 |
+| 10 分钟空闲自动休眠 | ✅ 2026-12-04T14:45:38Z `sleep_begin reason=idle_timeout` → 8s 后 `sleep_verified heartbeat_age=6` |
+| 休眠后手动唤醒 | ✅ `wake_begin` → `wake_ok elapsed_ms=4509`、`already_awake=false` |
