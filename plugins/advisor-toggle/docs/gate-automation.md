@@ -28,6 +28,13 @@
 `node scripts/gate.mjs mode --mode auto` 一律 `needs-user-confirmation`。v15 只要求调用方传
 `user_confirmed=true`，而助手自己就能传——那个参数是自证，已经删掉。
 
+**两个字段含义不同，别混用**：
+
+- `autoMode` 是**当前有效授权**：它决定 `openGate` 放不放行，"现在是不是 auto"只问它。
+- `userConfirmedAt` 是**最近一次用户手势的历史记录**：切回 `manual` 不清空（保留"上一次是谁在什么时候勾过"），
+  也不构成当前授权；再次勾选 `auto` 才产生新的一条（`at` 变、`generation` 对齐当时的状态）。
+  历史记录不能单独作为放行依据——`openGate` 读的是 `autoMode`。
+
 ## 3. 完整流程
 
 ```
@@ -113,6 +120,24 @@ node scripts/gate.mjs mode --url ... --session ... --mode manual
 - `--dry-run` 只做本地预检不发请求；`--json` 打印原始回执。
 - 本地预检与服务器端用**同一张条件表**（服务器是最终裁决者）：脚本拒绝时不会有任何副作用。
 
+### 5.1 四态分类：`scripts/gate-live-open.mjs`
+
+服务端没有 `operationId` 幂等键，客户端**无法证明**某次 `open` 是哪个实例执行的。这个脚本不掩盖这一点，只把一次 `open` 的结果分成四类，各自固定退出码，且**全程只发一次请求**：
+
+| 退出码 | result | 含义 | 判定依据 |
+|---|---|---|---|
+| `0` | `executed-attributable` | 服务端接受了本次 open | `gate.mjs` 退出 0 且回执 `ok:true` + `code:'opened'` |
+| `3` | `not-executed` | 没执行 | 本地预检拒绝（`sent:false`）或服务端明确 `ok:false`（`sent:true`） |
+| `4` | `enabled-unattributed` | 已开，但不是本次打开的 | 服务端回 `409 already-on` |
+| `5` | `unknown` | 结果未知，**不要重试** | 超时、子进程被信号杀、响应截断、回执不完整 |
+
+```bash
+node scripts/gate-live-open.mjs open --url http://127.0.0.1:57194 --session <id> --journal-count 12 --timeout 20000
+```
+
+- 「未知」永远不会被解释成「没执行」：超时说明请求可能已达服务端，重试会二次改状态。
+- 判断顺序是先 `--dry-run` 预检（同 `gate.mjs` 条件表），预检不过就直接 `exit 3`，一个请求都不发。
+
 ## 6. 工具入口：`advisor_gate`
 
 ```jsonc
@@ -141,3 +166,34 @@ node scripts/gate.mjs mode --url ... --session ... --mode manual
   `actor` 字段只用于回执留痕，不参与"算不算人工"的判定。
 - **`/toggle` 不做条件校验**：它被设计成人工出口，只做 nonce 校验；这与 `/override` 一样属于"低成本伪造可挡、
   现场身份不可证"的已知边界（见设计文档第 12 节），不要把它当安全边界。
+- **journal 在插件进程内存里**：`sessions = new Map()`（`index.js:169`），`journalAppend` 只 push 进数组
+  （`index.js:1854-1883`），插件重载或 DSH 进程重启即丢。它不是持久审计；`logs/` 与 notes 是另一条线索，
+  **不是**它的等价副本。
+- **journal 条数 ≠ 执行成功**：每条形如 `status:'authorized'`，只说明"本批有被记录的非只读工具调用意图"，
+  不说明写入成功，更不说明结果正确；`openGate` 拿它判 `no-execution-evidence`，判的是"发生过"，不是"做对了"。
+- **`purpose:'advisory-autoclosed'` 不产生授权**：它只是"开关已被 GO 自动关掉、但执行阶段仍按规定记账"的事实条目，
+  既不恢复开关关闭期间的拦截能力（v12 起门禁只记录不拦截），也不能当作后续放行的依据。
+- **`journalCount` 是会话累计值，不是本次交付的操作数**：每个非只读工具调用都会 +1，**验证命令自己也会 +1**
+  （一次 `pwsh` 跑测试就记一条）。所以 `open --journal-count N` 里的 N 必须在**同一次调用内**读取后立刻使用，
+  否则你读到 11、发请求时已经是 12，服务端会以 `journal-mismatch` 拒绝。拿它跟"我改了几个文件"对账是错的。
+
+## 8. 实测记录（v15.1，2026-12-04）
+
+环境：DSH GUI `http://127.0.0.1:57776`，会话 `session-b9bc949d-dd55-4b2f-82e3-30157820c5d0`；
+观测方式是对运行中的插件发真实 HTTP 请求并读回 `/state`（未改任何代码）。时间戳为毫秒 epoch。
+
+| # | 动作（真实回执） | `autoMode` | `userConfirmedAt` |
+| --- | --- | --- | --- |
+| 1 | 用户在胶囊上勾「执行后自动重开」后 `GET /state` | `auto` | `at=1796366393306, mode=auto, viaGui=true, source=capsule, generation=0` |
+| 2 | `POST /gate/mode {mode:manual, confirm:"user"}` → 200 | `manual` | 保持 `at=1796366393306`（历史不清空） |
+| 3 | 助手走工具路由 `POST /gate {action:mode, mode:auto, user_confirmed:true}` → **409** | `manual`（未变） | 未变（拒绝时不写假证据） |
+| 4 | 胶囊再勾 auto：`POST /gate/mode {mode:auto, confirm:"user"}` → 200 | `auto` | 更新为 `at=1796366509467, generation=1` |
+| 5 | 脚本入口 `gate.mjs mode --mode auto` → `{"ok":false,"code":"precondition",…}` **exit 3** | 不变 | 不变 |
+
+由此可以得到的结论（只限本次实测与当前实现，不当作形式化安全证明）：
+
+- 用户手势会写入确认记录，助手工具路由（409）与脚本入口（exit 3）都拿不到这条记录；
+- 同一条记录在"手势切换"时变、在"助手尝试"时不变，前后对照成立；
+- 切回 `manual` 不洗历史；`auto` 再次勾选才产生新记录，且 `generation` 与当时状态对齐。
+
+没有记录的事（不要从这张表推断）：多标签页并发点击、伪造 `Origin` 的本地进程、以及 `/toggle` 这条不校验条件的人工出口。

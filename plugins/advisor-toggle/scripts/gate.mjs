@@ -126,12 +126,24 @@ async function main() {
   }
 
   // 本地预检：先读一次状态，条件明显不满足就根本不发请求。
+  // v15.2（2026-12-04 实测 P1）：以前这里从 GET /state 取 `state.gate`，但 /state 根本没有 gate 字段
+  // （gate 视图只在 POST /gate action=status 的响应里），于是 open 的预检恒判「没有回执」，
+  // CLI 重开路径从来没跑通过。现在身份探针仍走 /state，gate 视图改走 /gate+status。
   const stateRes = await callJson(`${root}/state?session=${encodeURIComponent(opts.session)}`, { method: 'GET' })
   const state = stateRes.body || {}
   if (stateRes.status !== 200 || typeof state.enabled !== 'boolean' || !state.instanceId) {
     fail('usage', `地址不是 advisor-toggle（${root}）：需要返回 instanceId/enabled 的 /api/advisor-toggle/state；18765 是雷电桥端口`, { status: stateRes.status })
   }
-  const gate = state.gate || {}
+  const statusRes = await callJson(`${root}/gate`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ session: opts.session, action: 'status' }),
+  })
+  const gate = statusRes.body && statusRes.body.gate
+  if (statusRes.status !== 200 || !gate || typeof gate !== 'object' || typeof gate.enabled !== 'boolean') {
+    // fail closed：看不到真实 gate 视图就拒绝，绝不跳过预检直接发 open。
+    fail('precondition', `status 接口不可用（HTTP ${statusRes.status}）：拿不到 gate 视图，拒绝在看不见状态的情况下重开`)
+  }
   const mode = gate.mode === 'auto' ? 'auto' : 'manual'
 
   if (opts.action === 'close' && state.enabled !== true) fail('precondition', '开关已经是关闭状态（already-off）')

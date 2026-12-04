@@ -127,6 +127,11 @@ test('v15.1：GUI 手势可以切 auto，并留下 userConfirmedAt 证据', asyn
   assert.equal(state.userConfirmedAt.viaGui, true)
   assert.equal(state.userConfirmedAt.mode, 'auto')
   assert.equal(state.userConfirmedAt.source, 'capsule')
+  // 时间字段必须是数字毫秒（写成字符串或 undefined 会让"何时确认"失去意义），
+  // 并且要绑定到当时的代际：代际对不上说明记录是旧状态带过来的。
+  assert.equal(typeof state.userConfirmedAt.at, 'number')
+  assert.ok(state.userConfirmedAt.at > 0, 'userConfirmedAt.at 必须是正数毫秒')
+  assert.equal(state.userConfirmedAt.generation, state.generation)
 })
 
 test('v15.1：切回 manual 不需要手势，且 auto 关闭后自动重开仍受模式约束', async () => {
@@ -156,4 +161,7 @@ test('v15.1：/state 回显 autoMode 与用户勾选证据', async () => {
   assert.equal(res.statusCode, 200)
   assert.equal(res.body.autoMode, 'auto')
   assert.equal(res.body.userConfirmedAt.at, 1700000000000)
+  // 历史记录与当前授权要能对上代际：否则"用户确认过"可能是上一次会话残留。
+  assert.equal(res.body.userConfirmedAt.generation, state.generation)
+  assert.equal(typeof res.body.userConfirmedAt.at, 'number')
 })

@@ -2065,7 +2065,29 @@ export function apply(ctx, rawConfig = {}) {
         }
       }
     }
-    if (!state.enabled) return next()
+    if (!state.enabled) {
+      // v15.1（2026-12-04 实测死锁修复）：GO 自动关开关之后 enabled 是 false，但执行阶段的审计
+      // 记录不能跟着停——openGate 判「执行完成」要的是本批发生过被记录的写操作（journal ≥ 1），
+      // 而重开开关发生在交付前，那时开关仍然是关的。旧实现在这里直接 return，导致 GO 关得下去、
+      // 重开永远拿不到证据（gate.js:176 的 no-execution-evidence）。
+      // 只记 executing/revising，且**仍然放行**：不改变 v12「门禁不拦截工具」的语义。
+      if (phase === 'executing' || phase === 'revising') {
+        let version = state.version || ''
+        try {
+          version = await contentVersion({ maxAgeMs: 0 })
+          state.version = version
+        } catch {
+          // 版本取不到就留空：宁可标不清，也不伪造一个 versionBefore。
+        }
+        journalAppend(state, {
+          toolName: name,
+          params: paramsOfExec(exec),
+          versionBefore: version,
+          purpose: 'advisory-autoclosed',
+        })
+      }
+      return next()
+    }
     const currentVersion = await contentVersion({ maxAgeMs: 0 })
     state.version = currentVersion
     // GIT-A：阶段化门禁——拦不拦由 phase 决定，不由开关决定。
