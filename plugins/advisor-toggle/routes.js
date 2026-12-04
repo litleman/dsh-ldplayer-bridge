@@ -54,6 +54,9 @@ export function registerRoutes(DEP) {
             return send(200, {
               sessionId,
               enabled: state.enabled,
+              // 胶囊的第二个控件（执行后是否自动重开）要显示当前模式；userConfirmedAt 只读回显。
+              autoMode: gateModeOf(state),
+              userConfirmedAt: state.userConfirmedAt || null,
               advisory: state.advisory || null,
               round: state.round,
               verdict: state.verdict,
@@ -245,15 +248,41 @@ export function registerRoutes(DEP) {
               })
             }
             if (action === 'mode') {
-              const res = gateSetMode(state, String(body.mode || ''), {
-                actor: 'assistant',
-                userConfirmed: body.user_confirmed === true,
-              })
+              // 助手/脚本这条路只允许切回 manual：auto 必须由用户在胶囊上亲手勾选，
+              // 见下方 /gate/mode（浏览器专用）。以前这里信任 body.user_confirmed，
+              // 而助手自己就能传 true —— 那个「用户确认」是自证，等于没有。
+              const res = gateSetMode(state, String(body.mode || ''), { actor: 'assistant', viaGui: false })
               await log(`host:gate-mode session=${sessionId} ok=${res.ok} mode=${gateModeOf(state)} code=${res.code}`)
               if (!res.ok) return deny(res.code, res.reason || '')
               return send(200, { ok: true, ...base, mode: gateModeOf(state), code: res.code, gate: gateView(state) })
             }
             return send(400, { ok: false, ...base, code: 'bad-action', reason: 'action 只能是 status / close / open / mode' })
+          }
+          if (req.method === 'POST' && route === '/gate/mode') {
+            // GUI 专用：胶囊上的「执行完成后自动重开」勾选走这里。
+            // 判据是浏览器手势（confirm=user），助手工具与 gate.mjs 都没有这条通路。
+            const chunks = []
+            for await (const chunk of req) chunks.push(chunk)
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+            const sessionId = String(body.session || 'unknown')
+            if (body.confirm !== 'user') {
+              await log(`host:gate-mode-gui-rejected session=${sessionId} reason=not-user-gesture`)
+              return send(403, { ok: false, code: 'not-user-gesture', reason: '这个入口只接受用户在界面上点出来的请求' })
+            }
+            const state = stateOf(sessionId)
+            const nonceProblem = nonceIssue(state, body)
+            if (nonceProblem) {
+              await log(`host:gate-mode-gui-rejected session=${sessionId} reason=${nonceProblem}`)
+              return send(403, { ok: false, code: nonceProblem })
+            }
+            const res = gateSetMode(state, String(body.mode || ''), {
+              actor: 'user',
+              viaGui: true,
+              source: 'capsule',
+            })
+            await log(`host:gate-mode-gui session=${sessionId} ok=${res.ok} mode=${gateModeOf(state)} code=${res.code}`)
+            if (!res.ok) return send(409, { ok: false, code: res.code, reason: res.reason || '', gate: gateView(state) })
+            return send(200, { ok: true, mode: gateModeOf(state), code: res.code, gate: gateView(state) })
           }
           if (req.method === 'POST' && route === '/toggle') {
             const chunks = []

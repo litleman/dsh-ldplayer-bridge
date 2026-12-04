@@ -162,7 +162,7 @@ export function makeTools(DEP) {
           defineTool({
             name: 'advisor_gate',
             description:
-              '开关自动控制（v15）：拿到 GO 后开关会被自动关闭；执行完成后按模式重开。action=status 看当前开关/模式/关闭回执/是否该送审；action=close 人工关闭（写人工关闭回执，auto 模式也不会自动重开）；action=open 在执行完成后重开开关——必须带 done=true 与 journal_count（与 advisor_state.gate.journalCount 一致），manual 模式（默认）下助手调用会被拒绝，只有用户选过 auto 模式才允许；action=mode 切换模式，切到 auto 必须带 user_confirmed=true（用户主动选择）。条件不满足一律 ok:false + code，不会"先开工再补"。',
+              '开关自动控制（v15）：拿到 GO 后开关会被自动关闭；执行完成后按模式重开。action=status 看当前开关/模式/关闭回执/是否该送审；action=close 人工关闭（写人工关闭回执，auto 模式也不会自动重开）；action=open 在执行完成后重开开关——必须带 done=true 与 journal_count（与 advisor_state.gate.journalCount 一致），manual 模式（默认）下助手调用会被拒绝，只有用户在胶囊上勾选过 auto 才允许。action=mode 只能把开关切回 manual；切到 auto 一律失败（needs-user-confirmation）——auto 只能由用户在小胶囊的「执行后自动重开」上亲手勾选，这是界面手势，助手与脚本都没有这个入口。条件不满足一律 ok:false + code，不会"先开工再补"。',
             parameters: {
               action: {
                 type: 'string',
@@ -171,7 +171,7 @@ export function makeTools(DEP) {
               },
               mode: {
                 type: 'string',
-                description: 'action=mode 时的目标模式：manual（默认，执行完成后人工重开）或 auto（执行完成后自动重开并送审，需用户主动选择）。',
+                description: 'action=mode 时的目标模式：只能填 manual（切回「执行完成后由用户人工重开」）。auto 无法从这里设置——它只能由用户在胶囊上的「执行后自动重开」亲手勾选。',
               },
               reason: {
                 type: 'string',
@@ -187,7 +187,7 @@ export function makeTools(DEP) {
               },
               user_confirmed: {
                 type: 'boolean',
-                description: 'action=mode 切到 auto 时必须为 true：表示用户明确要求自动重开，助手不得自行切换。',
+                description: '已废弃：v15.1 起助手侧传 true 也不再能切 auto（自证参数无效）。auto 由用户在胶囊上勾选，切换 manual 不需要它。',
               },
             },
             output: {
@@ -234,12 +234,10 @@ export function makeTools(DEP) {
                   }
                 }
                 if (action === 'mode') {
-                  const res = gateSetMode(state, String(args?.mode || ''), {
-                    actor: 'assistant',
-                    userConfirmed: args?.user_confirmed === true,
-                  })
+                  // 助手侧一律 viaGui=false：auto 只能由胶囊（浏览器手势）写，见 /gate/mode。
+                  const res = gateSetMode(state, String(args?.mode || ''), { actor: 'assistant', viaGui: false })
                   await log(
-                    `advisor:gate-mode session=${sessionId} ok=${res.ok} mode=${gateModeOf(state)} confirmed=${args?.user_confirmed === true} code=${res.code}`,
+                    `advisor:gate-mode session=${sessionId} ok=${res.ok} mode=${gateModeOf(state)} code=${res.code}`,
                   )
                   return {
                     ok: res.ok,

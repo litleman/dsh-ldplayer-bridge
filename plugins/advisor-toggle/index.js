@@ -744,8 +744,9 @@ async function review(ctx, exec, phase, message) {
   const sessionId = sessionOf(exec)
   const state = stateOf(sessionId)
   if (!state.enabled) {
-    // 关着时完全静默：不抛错（抛错会变成用户可见的失败、也会误导模型以为工具坏了），
-    // 只回一个中性结果，什么也不做（对抗评审 MED-9）。
+    // 关着时不抛错（抛错会变成用户可见的失败、也会误导模型以为工具坏了），但也**不许静默**：
+    // 以前这里 error 留空，工具渲染成「顾问没有返回」，把「没开开关」误报成「顾问挂了」，
+    // 连我自己都被带偏过（2026-12-04 实测）。现在把原因与下一步写清楚。
     await log(`advisor:${phase}-skipped session=${sessionId} reason=disabled`)
     return {
       sessionId,
@@ -754,7 +755,7 @@ async function review(ctx, exec, phase, message) {
       verdict: '',
       reply: '',
       ok: false,
-      error: '',
+      error: '开关已关闭：评审没有发出（不是顾问不可用）。',
       version: state.version || '',
       round: state.round,
       noGoStreak: state.noGoStreak,
@@ -793,7 +794,7 @@ async function renew(ctx, exec, message) {
   const state = stateOf(sessionId)
   if (!state.enabled) {
     await log(`advisor:renew-skipped session=${sessionId} reason=disabled`)
-    return { sessionId, phase: 'renew', enabled: false, verdict: '', reply: '', ok: false, error: '', version: state.version || '', round: state.round, noGoStreak: state.noGoStreak, notePath: '' }
+    return { sessionId, phase: 'renew', enabled: false, verdict: '', reply: '', ok: false, error: '开关已关闭：续期请求没有发出（不是顾问不可用）。请先点亮「顾问开关」，再重新调用。', version: state.version || '', round: state.round, noGoStreak: state.noGoStreak, notePath: '' }
   }
   const g = state.grant
   if (!g) {
@@ -1752,7 +1753,7 @@ function extractIssues(reply) {
 async function askAdvisor(exec, question) {
   const sessionId = sessionOf(exec)
   const state = stateOf(sessionId)
-  if (!state.enabled) return { ok: false, enabled: false, message: '顾问开关没有打开' }
+  if (!state.enabled) return { ok: false, enabled: false, message: '开关已关闭：问答没有发出（不是顾问不可用）。请先点亮「顾问开关」再问——打开开关是用户的动作。' }
   const text = String(question || '').trim().slice(0, 8000)
   if (!text) return { ok: false, enabled: true, error: 'empty-question' }
   const task = await bridgeTask({ action: 'send', text, timeoutSeconds: DEFAULTS.timeoutSeconds })
@@ -1908,17 +1909,29 @@ function formatAdvisorResult(value) {
   if (value.reply) parts.push('', value.reply)
   if (!value.ok) {
     parts.push('', `失败原因：${value.error || '顾问没有返回'}`)
-    parts.push(`当前链路：桥接=${bridgeState()}；脚本状态见 /v1/status；开关=${value.autoOff ? '已自动关闭' : '仍开启'}`)
-    parts.push(
-      [
-        '按这个顺序排查（多数情况是模拟器/页面这一侧）：',
-        '① 雷电是否在跑：ldconsole list2 看状态，没跑就 ldconsole launch --index 0 --headless；',
-        '② Via 是否停在 chatgpt.com 且已登录（不是登录页/错误页）；',
-        '③ 端口转发：adb reverse tcp:18765 tcp:18765；',
-        '④ 对话是否已满：直接调 gpt_new_chat 开一个新对话再重试；',
-        '⑤ 仍然失败就先关掉顾问开关（点胶囊或长按 3 秒）继续干活，别停在这里。',
-      ].join('\n'),
-    )
+    // 开关关着时评审根本没发出去（reviewLocked 早退），这时候再打印桥接状态和
+    // 「雷电是否在跑」那一串，会把用户引到模拟器上去排查一个不存在的问题——2026-12-04 实测
+    // 就踩过：失败原因写着「开关已关闭」，尾巴却写着「开关=仍开启」。
+    if (value.enabled === false) {
+      parts.push(
+        [
+          '当前链路：本地未发出任何请求（开关关着，桥接与页面都没被触碰）。',
+          '下一步只有一件事：在对话框输入框左侧点亮「顾问开关」——这是用户的动作，助手不能代开——然后重新调用本工具。',
+        ].join('\n'),
+      )
+    } else {
+      parts.push(`当前链路：桥接=${bridgeState()}；脚本状态见 /v1/status；开关=${value.autoOff ? '已自动关闭' : '仍开启'}`)
+      parts.push(
+        [
+          '按这个顺序排查（多数情况是模拟器/页面这一侧）：',
+          '① 雷电是否在跑：ldconsole list2 看状态，没跑就 ldconsole launch --index 0 --headless；',
+          '② Via 是否停在 chatgpt.com 且已登录（不是登录页/错误页）；',
+          '③ 端口转发：adb reverse tcp:18765 tcp:18765；',
+          '④ 对话是否已满：直接调 gpt_new_chat 开一个新对话再重试；',
+          '⑤ 仍然失败就先关掉顾问开关（点胶囊或长按 3 秒）继续干活，别停在这里。',
+        ].join('\n'),
+      )
+    }
   }
   if (value.autoOff) {
     parts.push(

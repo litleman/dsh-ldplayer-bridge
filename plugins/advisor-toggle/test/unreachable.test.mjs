@@ -68,6 +68,21 @@ test('顾问不可达：工具回执里必须能看到真实失败原因与排�
   assert.match(text, /长按 3 秒/)
 })
 
+test('开关关闭：回执不把「没发出」渲染成「顾问挂了」，也不再打印模拟器排查', () => {
+  const text = mod.__test.formatAdvisorResult({
+    ok: false,
+    enabled: false,
+    verdict: '',
+    reply: '',
+    error: '开关已关闭：评审没有发出（不是顾问不可用）。',
+  })
+  assert.match(text, /评审没有发出/)
+  assert.match(text, /点亮「顾问开关」/)
+  assert.doesNotMatch(text, /桥接=/, '开关关着时桥接根本没被触碰，不该打印桥接状态')
+  assert.doesNotMatch(text, /ldconsole/, '不该把用户引去排查模拟器')
+  assert.doesNotMatch(text, /开关=仍开启/, '不能自相矛盾（失败原因写已关闭、尾巴写仍开启）')
+})
+
 test('顾问不可达：连续 3 次失败自动关掉开关，并标明 autoOff', async () => {
   await withFailingBridge(async () => {
     const sessionId = 'unreachable-session'

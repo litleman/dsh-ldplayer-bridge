@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | `advisor_plan` | 动手前 | `tools/pre-execute` 门禁拦下所有非只读工具，拒绝理由里带当前版本号和两条出路 |
 | `advisor_review` | 交付前 | 拿到执行批次后，`agent/pre-step` 会在每一步注入「还没对当前版本做交付验收」的提醒 |
-| `advisor_gate`（v15） | 开关自动控制：看状态 / 人工关闭 / auto 模式重开 / 切模式 | 条件不满足返回 `ok:false + code`，不做任何动作（见「开关自动控制」一节） |
+| `advisor_gate`（v15/v15.1） | 开关自动控制：看状态 / 人工关闭 / auto 模式重开 / 切回 manual（auto 只能由用户在胶囊上勾选） | 条件不满足返回 `ok:false + code`，不做任何动作（见「开关自动控制」一节） |
 
 两个工具都通过 Bridge（`http://127.0.0.1:18765`，头 `X-DSH-Token`）创建任务并轮询结果，默认等 600 秒。
 
@@ -148,8 +148,13 @@
 
 1. **拿到 GO 就自动关**：`advisor_plan` / `advisor_review` 得到 `VERDICT: GO` 后，插件调 `closeAfterGo()` 把开关关掉并写回执
    （`gateReceipt{by:go-autoclose, reason:plan-go|review-go, generation}`），工具回执里直接带 `gate.enabled=false`；
-2. **执行完成后按模式重开**：`manual`（默认）等人手动打开；`auto`（必须用户主动选择）允许脚本
+2. **执行完成后按模式重开**：`manual`（默认）等人手动打开；`auto` 允许脚本
    `node scripts/gate.mjs open --done --journal-count <N>` 打开并置 `reviewDue`，助手下一轮送审。
+
+**auto 只能由用户亲手勾选**（v15.1）：输入框左侧胶囊组的第二个小胶囊「执行后手动重开 / 执行后自动重开」，
+走浏览器专用的 `POST /api/advisor-toggle/gate/mode`（`confirm: "user"`），并把
+`userConfirmedAt{at,mode,viaGui,source,generation}` 留在状态里。`advisor_gate action=mode` 与
+`gate.mjs mode` 只能切回 `manual`——v15 那个「传 `user_confirmed=true` 就放行」的参数是助手自证，已废弃。
 
 两个方向都**先过条件再动手**，条件不满足即拒绝（脚本退出码非零、工具返回 `ok:false + code`），
 条件表、状态机与边界见 [`docs/gate-automation.md`](docs/gate-automation.md)；入口是

@@ -56,6 +56,8 @@ export function gateView(state) {
     journalCount: journalCountOf(state),
     reviewDue: Boolean(state && state.reviewDue),
     lastReopen: state && state.lastReopen ? { ...state.lastReopen } : null,
+    // auto 模式的用户勾选证据：只由 GUI 写入，助手看不到也改不了（null 表示从没勾过）。
+    userConfirmedAt: state && state.userConfirmedAt ? { ...state.userConfirmedAt } : null,
   }
 }
 
@@ -208,23 +210,30 @@ export function openGate(state, { actor = 'assistant', done = false, journalCoun
   }
 }
 
-// 模式切换：auto 必须由用户主动选择（userConfirmed），否则拒绝。
-export function setGateMode(state, mode, { actor = 'assistant', userConfirmed = false } = {}) {
+// 模式切换：auto 只能由 GUI（胶囊上的勾选）写入，助手调用一律拒绝。
+// v15.1 修掉的自证洞：以前只要求调用方传 userConfirmed=true，而助手完全能自己传这个布尔值，
+// 「用户主动选择」形同虚设。现在切 auto 的唯一通道是浏览器侧的 POST /gate/mode（viaGui），
+// 由胶囊按钮产生，助手工具与 gate.mjs 都没有这条路；切回 manual 不需要确认（收紧是安全方向）。
+export function setGateMode(state, mode, { actor = 'assistant', viaGui = false, source = '', at = Date.now() } = {}) {
   if (!state || typeof state !== 'object') return { ok: false, code: 'bad-state', reason: '状态对象不可用' }
   const next = String(mode || '')
   if (!GATE_MODES.includes(next)) {
     return { ok: false, code: 'bad-mode', reason: `模式只能是 ${GATE_MODES.join(' / ')}` }
   }
-  if (next === 'auto' && !userConfirmed) {
+  if (next === 'auto' && viaGui !== true) {
     return {
       ok: false,
       code: 'needs-user-confirmation',
-      reason: 'auto 模式必须由用户主动选择（user_confirmed=true）；助手不得自行切换到自动重开',
+      reason: 'auto 模式只能由你在胶囊上勾选「执行完成后自动重开」；助手与脚本都没有这个权限，不能代选',
     }
   }
   const before = gateMode(state)
   state.autoMode = next
+  if (next === 'auto') {
+    // 用户亲手勾选过 auto 的证据：带时间、来源与当时的 generation，供审计与 UI 复查。
+    state.userConfirmedAt = { at, mode: next, viaGui: true, source: String(source || 'gui'), generation: Number(state.generation || 0) }
+  }
   state.stateVersion = Number(state.stateVersion || 0) + 1
-  state.updatedAt = Date.now()
+  state.updatedAt = at
   return { ok: true, code: 'mode-set', before, mode: next, actor: String(actor) }
 }

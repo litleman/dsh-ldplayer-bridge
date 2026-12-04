@@ -8,8 +8,9 @@
 这里的"顾问开关"是**会话内开关** `advisor_state.enabled`（跟会话走，决定这个会话还要不要走顾问评审），
 **不是** profile 里 `advisor-toggle` 插件的启用状态（那是 `plugin_manager` 管的东西，本机制不碰）。
 
-开关关着时 `advisor_review` 会**静默返回**（`{ok:false, enabled:false}`）——所以 auto 模式的"打开再送审"是硬约束：
-先亮开关，评审才真的发生。
+开关关着时评审根本不会发出。v15.1 起回执里直接写「开关已关闭：评审没有发出（不是顾问不可用）」并给出下一步，
+不再渲染成「顾问没有返回」——那是 2026-12-04 实测踩到的误报（日志 `advisor:plan-skipped reason=disabled`）。
+所以 auto 模式的"打开再送审"是硬约束：先亮开关，评审才真的发生。
 
 ## 2. 两个模式
 
@@ -18,8 +19,14 @@
 | `manual`（默认） | 人 | 用户自己把开关打开（界面上点，或让助手用 `advisor_gate action=open`？——不行，manual 下助手调用会被拒） |
 | `auto` | 脚本 | `node scripts/gate.mjs open --done --journal-count <N>`，之后助手**下一轮**立即调用 `advisor_review` |
 
-切到 `auto` **必须由用户主动选择**：`advisor_gate action=mode mode=auto user_confirmed=true`
-或 `node scripts/gate.mjs mode --mode auto --user-confirmed`。助手不得自己切。
+切到 `auto` **只能由用户在界面上亲手勾选**：对话框输入框左侧的胶囊组里，第二个小胶囊
+「执行后手动重开 / 执行后自动重开」，点一下就是选择 auto，再点一下切回 manual。
+它走浏览器专用的 `POST /api/advisor-toggle/gate/mode`（`confirm: "user"`），服务端会把
+`userConfirmedAt: { at, mode, viaGui: true, source: "capsule", generation }` 留在状态里。
+
+**助手与脚本都没有这个入口**（v15.1）：`advisor_gate action=mode mode=auto` 和
+`node scripts/gate.mjs mode --mode auto` 一律 `needs-user-confirmation`。v15 只要求调用方传
+`user_confirmed=true`，而助手自己就能传——那个参数是自证，已经删掉。
 
 ## 3. 完整流程
 
@@ -80,7 +87,8 @@ advisor_plan
 | 条件 | code |
 | --- | --- |
 | 只接受 `manual` / `auto` | `bad-mode` |
-| 切 `auto` 必须带 `user_confirmed=true` | `needs-user-confirmation` |
+| 切 `auto` 必须是 GUI 手势（`viaGui`，只由 `/gate/mode` 传入） | `needs-user-confirmation` |
+| `userConfirmedAt` 只在切到 auto 成功时写入（时间/来源/当时代际），助手调不到 | — |
 
 ## 5. 受控脚本 `scripts/gate.mjs`
 
@@ -94,8 +102,9 @@ node scripts/gate.mjs close --url ... --session ... --reason "手动先关"
 # auto 模式下、执行完成后重开
 node scripts/gate.mjs open --url ... --session ... --done --journal-count 12
 
-# 用户主动选择 auto
-node scripts/gate.mjs mode --url ... --session ... --mode auto --user-confirmed
+# 切回 manual（收紧方向，不需要用户手势）
+node scripts/gate.mjs mode --url ... --session ... --mode manual
+# 切 auto：没有这条命令。auto 只能在 DSH 界面的第二个小胶囊上由用户亲手勾选。
 ```
 
 - 地址：`--url` 或 `DSH_ADVISOR_URL`，**故意没有默认值**——`18765` 是雷电桥的端口，指错了会"看起来成功"地打到另一个服务上。
@@ -110,7 +119,7 @@ node scripts/gate.mjs mode --url ... --session ... --mode auto --user-confirmed
 { "action": "status" }                                  // 看 { enabled, mode, receipt, journalCount, reviewDue }
 { "action": "close", "reason": "…" }                     // 人工关闭（会写 by:manual 的回执）
 { "action": "open", "done": true, "journal_count": 12 }  // auto 模式重开
-{ "action": "mode", "mode": "auto", "user_confirmed": true }
+{ "action": "mode", "mode": "manual" }                   // 只能切回 manual；auto 只有 GUI 能设
 ```
 
 `advisor_plan` / `advisor_review` 的回执里也带 `gate` 字段（`enabled/mode/receipt/reviewDue/journalCount`），

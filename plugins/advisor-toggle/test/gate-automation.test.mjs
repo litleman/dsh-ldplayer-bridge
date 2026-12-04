@@ -93,7 +93,7 @@ test('open：manual 模式（默认）必须拒绝——执行完成后由人工
 
 test('open：auto 模式 + done + journal 一致 → 打开并标 reviewDue', () => {
   const state = goState()
-  const mode = setGateMode(state, 'auto', { actor: 'user', userConfirmed: true })
+  const mode = setGateMode(state, 'auto', { actor: 'user', viaGui: true, source: 'capsule' })
   assert.equal(mode.ok, true)
   closeAfterGo(state, { phase: 'plan', planId: 'plan-1' })
   const result = openGate(state, { actor: 'assistant', done: true, journalCount: 1 })
@@ -108,7 +108,7 @@ test('open：auto 模式 + done + journal 一致 → 打开并标 reviewDue', ()
 test('open 的条件下限：没 done / journal 不符 / 没执行证据 / 人工关闭 / 状态已变，全部拒绝', () => {
   const make = () => {
     const state = goState()
-    setGateMode(state, 'auto', { actor: 'user', userConfirmed: true })
+    setGateMode(state, 'auto', { actor: 'user', viaGui: true, source: 'capsule' })
     closeAfterGo(state, { phase: 'plan', planId: 'plan-1' })
     return state
   }
@@ -124,7 +124,7 @@ test('open 的条件下限：没 done / journal 不符 / 没执行证据 / 人�
   assert.equal(openGate(noEvidence, { done: true, journalCount: 0 }).code, 'no-execution-evidence')
 
   const manualClose = goState()
-  setGateMode(manualClose, 'auto', { actor: 'user', userConfirmed: true })
+  setGateMode(manualClose, 'auto', { actor: 'user', viaGui: true, source: 'capsule' })
   closeManual(manualClose, { reason: '人工先关一下' })
   assert.equal(openGate(manualClose, { done: true, journalCount: 1 }).code, 'not-auto-closed')
 
@@ -136,13 +136,22 @@ test('open 的条件下限：没 done / journal 不符 / 没执行证据 / 人�
   assert.equal(openGate(alreadyOn, { done: true, journalCount: 1 }).code, 'already-on')
 })
 
-test('setGateMode：非法模式拒绝；auto 必须有用户确认', () => {
+test('setGateMode：非法模式拒绝；auto 只能走 GUI 手势（助手自证无效）', () => {
   const state = goState()
   assert.equal(setGateMode(state, 'yolo').code, 'bad-mode')
   assert.equal(setGateMode(state, 'auto').code, 'needs-user-confirmation')
+  // v15.1：助手自己传 userConfirmed 不再有效——那个布尔值本来就不可信。
+  assert.equal(setGateMode(state, 'auto', { actor: 'assistant', userConfirmed: true }).code, 'needs-user-confirmation')
   assert.equal(gateMode(state), 'manual', '没确认时模式不许变')
-  assert.equal(setGateMode(state, 'auto', { userConfirmed: true }).ok, true)
+  const viaGui = setGateMode(state, 'auto', { actor: 'user', viaGui: true, source: 'capsule', at: 1700000000000 })
+  assert.equal(viaGui.ok, true)
   assert.equal(gateMode(state), 'auto')
+  assert.deepEqual(
+    state.userConfirmedAt,
+    { at: 1700000000000, mode: 'auto', viaGui: true, source: 'capsule', generation: Number(state.generation || 0) },
+    '用户手势证据要留档（时间/来源/当时代际）',
+  )
+  assert.equal(gateView(state).userConfirmedAt.mode, 'auto', 'gateView 要能看到这份证据')
 })
 
 // ---- 端到端：真跑 review 的 plan GO 分支，验证插件自己把开关关了 ----

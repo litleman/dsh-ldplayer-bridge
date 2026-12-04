@@ -84,6 +84,13 @@ function stubDep(box) {
     workspacePath: () => box.workspace,
     workspaceProblem: () => '',
     writeSurface: () => ({}),
+    // v15：/state 会读开关模式（gateModeOf），/gate 系列依赖这五个函数——夹具必须给全，
+    // 少一个就是 500（这里曾经就漏了，测试抓到的是「/state 挂掉」而不是「workspace 没刷新」）。
+    gateView: () => ({ enabled: Boolean(baseState.enabled), mode: 'manual' }),
+    gateModeOf: () => 'manual',
+    gateCancel: () => ({ ok: true, code: 'closed' }),
+    gateOpen: () => ({ ok: false, code: 'no-receipt' }),
+    gateSetMode: () => ({ ok: false, code: 'needs-user-confirmation' }),
   }
 }
 

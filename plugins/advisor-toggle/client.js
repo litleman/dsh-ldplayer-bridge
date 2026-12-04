@@ -45,6 +45,12 @@ window.__ModuleLoader__.load({
 .advisor-chip[data-phase="paused"] .advisor-dot{opacity:.45}
 .advisor-chip[data-phase="delivering"]{border-style:dotted}
 .advisor-chip .advisor-label{font-variant-numeric:tabular-nums}
+/* v15.1：模式钩子——「执行完成后自动重开」只能在这里由用户亲手勾选（浏览器手势），
+   助手工具与脚本没有这个入口，所以别再给服务端加「user_confirmed=true」这种自证参数。 */
+.advisor-group{display:inline-flex;align-items:center;gap:6px}
+.advisor-mode{height:24px;font-size:11px;padding:0 8px}
+.advisor-mode[data-auto="1"]{background:${C.on};border-color:${C.onBorder};color:${C.onText}}
+.advisor-mode:disabled{cursor:not-allowed;opacity:.5}
 `
       document.head.appendChild(style)
     }
@@ -59,7 +65,7 @@ window.__ModuleLoader__.load({
     function AdvisorChip(props) {
       ensureStyles()
       const sessionId = sessionOf(props)
-      const [state, setState] = useState({ enabled: false, noGoStreak: 0 })
+      const [state, setState] = useState({ enabled: false, noGoStreak: 0, autoMode: 'manual' })
       const [busy, setBusy] = useState(false)
       const [stale, setStale] = useState(false)
       const inflight = useRef(false)
@@ -104,6 +110,8 @@ window.__ModuleLoader__.load({
             // 自动关闭 = 评审保护已退出，必须显示出来（不能当成普通"关"）。
             autoOff: Boolean(next.autoOff),
             autoOffReason: String(next.autoOffReason || ''),
+            // v15.1：auto = 执行完成后由脚本自动重开；manual = 等你人工重开（默认）。
+            autoMode: next.autoMode === 'auto' ? 'auto' : 'manual',
             loaded: true,
           })
           setStale(false)
@@ -293,7 +301,8 @@ window.__ModuleLoader__.load({
         : ''
 
       const label = state.enabled ? `顾问已开启${phaseHint}` : autoOff ? '评审保护已退出' : '顾问开关'
-      return h(
+      const autoMode = state.autoMode === 'auto'
+      const chip = h(
         'button',
         {
           type: 'button',
@@ -335,6 +344,92 @@ window.__ModuleLoader__.load({
         h('span', { className: 'advisor-dot' }),
         h('span', { className: 'advisor-label' }, label),
       )
+      return chip
+    }
+
+    // 独立的小胶囊：执行完成后是「等人工重开」（默认）还是「自动重开继续送审」。
+    // 只有这个组件（浏览器手势，confirm='user'）能切 auto；服务端 /gate/mode 只认它。
+    // 助手工具走 /gate 的 action=mode，那条路切 auto 一律 needs-user-confirmation —— v15.1 堵掉的自证洞。
+    function AdvisorModeChip(props) {
+      ensureStyles()
+      const sessionId = sessionOf(props)
+      const [mode, setMode] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [stale, setStale] = useState(false)
+      const inflight = useRef(false)
+
+      const refresh = useCallback(async () => {
+        if (!sessionId) return
+        try {
+          const response = await fetch(`${API}/state?session=${encodeURIComponent(sessionId)}`, {
+            headers: { accept: 'application/json' },
+          })
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
+          const next = await response.json()
+          setMode(next.autoMode === 'auto' ? 'auto' : 'manual')
+          setStale(false)
+        } catch {
+          setStale(true)
+        }
+      }, [sessionId])
+
+      useEffect(() => {
+        let cancelled = false
+        let timer = null
+        const tick = async () => {
+          if (cancelled) return
+          if (document.visibilityState !== 'hidden') await refresh()
+          if (!cancelled) timer = setTimeout(tick, 5000)
+        }
+        tick()
+        return () => {
+          cancelled = true
+          if (timer) clearTimeout(timer)
+        }
+      }, [refresh])
+
+      const flip = useCallback(async () => {
+        if (!sessionId || inflight.current || !mode) return
+        inflight.current = true
+        setBusy(true)
+        const target = mode === 'auto' ? 'manual' : 'auto'
+        try {
+          const response = await fetch(`${API}/gate/mode`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ session: sessionId, mode: target, confirm: 'user' }),
+          })
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
+          const next = await response.json()
+          setMode(next.mode === 'auto' ? 'auto' : 'manual')
+          setStale(false)
+        } catch {
+          await refresh()
+        } finally {
+          inflight.current = false
+          setBusy(false)
+        }
+      }, [mode, refresh, sessionId])
+
+      if (!sessionId || !mode) return null
+      const auto = mode === 'auto'
+      return h(
+        'button',
+        {
+          type: 'button',
+          className: 'advisor-chip advisor-mode',
+          'data-auto': auto ? '1' : '0',
+          'data-stale': stale ? '1' : '0',
+          title: stale
+            ? '执行后行为：状态同步失败，显示可能不是最新的'
+            : auto
+              ? '执行完成后自动重开开关并提醒送审（你在界面上亲手选的）。点一下改回「等你人工重开」。'
+              : '默认：执行完成后等你人工重开开关。点一下改为「执行完成后自动重开」——只有你能改，助手改不了。',
+          onClick: flip,
+          disabled: busy,
+        },
+        h('span', { className: 'advisor-label' }, auto ? '执行后自动重开' : '执行后手动重开'),
+      )
     }
 
     return {
@@ -344,6 +439,11 @@ window.__ModuleLoader__.load({
         ensureStyles()
         ctx.slots.inject(SLOT, () =>
           ctx.slots.register({ name: SLOT, id: PLUGIN, order: 30, label: '顾问' }, AdvisorChip),
+        )
+        // 模式胶囊独立注册：开关胶囊必须保持单一 <button> 根节点（长按 3 秒的测试盯着根节点的
+        // onPointerDown），所以不能把第二个按钮塞进同一个组件里。
+        ctx.slots.inject(SLOT, () =>
+          ctx.slots.register({ name: SLOT, id: `${PLUGIN}-mode`, order: 31, label: '执行后自动重开' }, AdvisorModeChip),
         )
       },
     }

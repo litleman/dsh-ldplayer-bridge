@@ -105,7 +105,7 @@ function autoClosedState() {
   const closed = closeAfterGo(state, { phase: 'plan', planId: 'plan-1' })
   assert.equal(closed.ok, true, '前置：状态应当能被 GO 自动关闭')
   state.journal = [{ toolName: 'write' }] // 执行期间写入了一条
-  setGateMode(state, 'auto', { userConfirmed: true })
+  setGateMode(state, 'auto', { actor: 'user', viaGui: true, source: 'capsule' })
   return state
 }
 

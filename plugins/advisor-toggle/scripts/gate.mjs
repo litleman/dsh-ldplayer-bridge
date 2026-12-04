@@ -5,13 +5,13 @@
 //   1) 脚本只做「条件满足的机械动作」，关闭/打开都必须先满足条件，否则**拒绝启动**；
 //   2) 关闭条件的判定标准与插件内「GO 自动关闭」完全一致——同一套条件表，不另立一套；
 //   3) manual 模式（默认）下脚本不能替你「打开」开关：执行完成后由人工重开；
-//      auto 模式必须先由用户主动选择（setGateMode 需要 userConfirmed）。
+//      auto 模式只能在胶囊上由用户亲手勾选（v15.1 起脚本没有这个权限）。
 //
 // 用法：
 //   node scripts/gate.mjs status --url http://127.0.0.1:57194 --session <sessionId>
 //   node scripts/gate.mjs close  --url ... --session ... --reason "GO 后自动关闭"
 //   node scripts/gate.mjs open   --url ... --session ... --done --journal-count 12
-//   node scripts/gate.mjs mode   --url ... --session ... --mode auto --user-confirmed
+//   node scripts/gate.mjs mode   --url ... --session ... --mode manual   （auto 只能由用户在胶囊上勾选）
 //   选项：--json 原样打印回执；--dry-run 只做本地预检、不发请求。
 //
 // 退出码：0 成功；1 服务器拒绝（条件不满足）；2 用法/地址错误；3 本地预检拒绝（请求未发出）。
@@ -77,7 +77,7 @@ function usageText() {
   return [
     'node scripts/gate.mjs <status|close|open|mode> --url <host> --session <id> [--reason ...]',
     '  open 需要 --done 与 --journal-count <N>（必须等于当前写入日志条数）',
-    '  mode auto 需要 --user-confirmed（用户主动选择自动重连）',
+    '  mode 只能填 manual；auto 只能由用户在 DSH 胶囊上的「执行后自动重开」勾选（助手与脚本无此权限）',
   ].join('\n')
 }
 
@@ -122,7 +122,7 @@ async function main() {
   }
   if (opts.action === 'mode') {
     if (opts.mode !== 'manual' && opts.mode !== 'auto') fail('precondition', 'mode 只能是 manual 或 auto')
-    if (opts.mode === 'auto' && !opts.userConfirmed) fail('precondition', '切到 auto 需要 --user-confirmed：只能由用户主动选择，助手不得自行切换')
+    if (opts.mode === 'auto') fail('precondition', 'auto 只能在 DSH 界面胶囊上勾选「执行后自动重开」：脚本与助手都没有这个权限（v15.1）')
   }
 
   // 本地预检：先读一次状态，条件明显不满足就根本不发请求。
@@ -140,7 +140,7 @@ async function main() {
     const receipt = gate.receipt || null
     if (!receipt || receipt.by !== 'go-autoclose') fail('precondition', '没有「GO 自动关闭」的回执：只有拿到 GO 后关掉的那次，才由脚本重开（人工关闭不自动重开）')
     if (Number(receipt.generation) !== Number(state.generation)) fail('precondition', `关闭后状态又被改过（回执 generation=${receipt.generation}，当前 ${state.generation}）：请人工确认`)
-    if (mode !== 'auto') fail('precondition', '当前是 manual 模式：执行完成后由人工重开。要自动重开，先由用户选择 auto 模式（node scripts/gate.mjs mode --mode auto --user-confirmed）')
+    if (mode !== 'auto') fail('precondition', '当前是 manual 模式：执行完成后由人工重开。要自动重开，请在 DSH 胶囊上勾选「执行后自动重开」（auto 只能由用户亲手选）')
     if (opts.journalCount !== Number(gate.journalCount || 0)) fail('precondition', `--journal-count=${opts.journalCount} 与当前写入日志条数 ${gate.journalCount || 0} 不一致：没有执行证据或状态已变`)
   }
 
@@ -158,7 +158,6 @@ async function main() {
   }
   if (opts.action === 'mode') {
     payload.mode = opts.mode
-    payload.user_confirmed = opts.userConfirmed
   }
 
   const res = await callJson(`${root}/gate`, {

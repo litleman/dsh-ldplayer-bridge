@@ -82,8 +82,10 @@ function makeHarness({ enabled = true } = {}) {
           plugin.apply({
             slots: {
               inject: (_slot, fn) => fn(),
-              register: (_registration, component) => {
-                Component = component;
+              register: (registration, component) => {
+                // v15.1：槽里现在注册了两个组件（开关 + 执行后模式），长按测试只针对开关那个；
+                // 不按 id 过滤会拿到后注册的模式胶囊，根节点就不是带 onPointerDown 的按钮了。
+                if (!registration || registration.id === 'advisor-toggle') Component = component;
                 return () => {};
               },
             },
