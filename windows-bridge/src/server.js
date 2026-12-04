@@ -140,6 +140,7 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
     // 这是一个近乎空白的页面，只保留一个 25s 的长轮询等唤醒信号；不碰 cookie，
     // 也不 force-stop mark.via，所以登录态原样保留。
     if (req.method === 'GET' && segments[0] === 'sleep' && segments.length === 2) {
+      currentToken(); // 轮换后旧的 /sleep 链接必须立即失效，与 API 口径一致
       if (!tokenMatches(segments[1] || '', config.token)) {
         throw new HttpError(401, 'unauthorized', '休眠页链接的 token 不匹配。');
       }
@@ -383,9 +384,11 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
   }
 
   function requireToken(req) {
-    const supplied = req.headers['x-dsh-token'];
-    const expected = tokenMatches(typeof supplied === 'string' ? supplied : '', config.token) ? config.token : currentToken();
-    if (!tokenMatches(typeof supplied === 'string' ? supplied : '', expected)) {
+    const supplied = typeof req.headers['x-dsh-token'] === 'string' ? req.headers['x-dsh-token'] : '';
+    // 2026-12-04 实测：先比对内存值再读文件，会让轮换后的「旧 token」一直有效到重启。
+    // 轮换的语义就是旧凭据立即失效，所以这里必须先按 mtime 热更新，再比。
+    currentToken();
+    if (!tokenMatches(supplied, config.token)) {
       throw new HttpError(401, 'unauthorized', 'X-DSH-Token 缺失或不匹配。');
     }
   }

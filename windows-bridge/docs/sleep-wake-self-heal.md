@@ -143,3 +143,44 @@
 | 空闲休眠后自动唤醒 | ✅ wake reason=verify_auto_wake_after_idle_sleep → 4.0s 恢复心跳（wake_ok elapsed_ms=4008），sleeping=false |
 | 页面脚本版本过旧 | ⚠️ 不支持 sleep 指令时 12s 验证失败 → 回滚 + `last_error` 提示升级脚本 |
 | 服务重启后状态一致 | ✅ 重启 bridge 后 `sleeping` 仍为 true、`idle` 继续累计 |
+
+## 7. 2026-12-04 硬化：陈旧心跳 / token 轮换 / 状态写盘重试
+
+### 7.1 「醒着」必须由心跳证明
+
+`ensureAwake(reason)` 在 `sleeping=false` 时也检查心跳（`heartbeatAgeMs()`）：
+
+| 心跳年龄 | 行为 |
+|---|---|
+| `null`（从未有客户端） | 直接 `already_awake` —— 全新部署 / 内嵌测试不能因此阻塞 90s |
+| `≤ max(15000, tickMs×3)` | `already_awake`，不重开页面 |
+| `>` 阈值 | 记 `wake_stale_heartbeat_from_awake`，照常走「唤醒 → 超时自愈一次」 |
+
+原因（2026-12-04 事故 `req-000899`）：状态没标 sleeping、页面早已被 `force-stop`，旧逻辑直接放行 → 任务入队无人领取 → 240s 静默超时。同样的判定也放在 `wake()` 开头（`wake_stale_heartbeat`）。
+
+### 7.2 token 轮换立即生效
+
+`requireToken()` 现在**先**按 config.json 的 `mtimeMs` 热更新（`currentToken()`）**再**比对，`/sleep/<token>` 页面链接同样先刷新。语义：轮换那一刻起旧 token 立即 401，不需要重启进程。
+
+- 读不到 / JSON 非法：只 `catch` 沿用内存 token，不拒绝服务、不崩。
+- 取证（真实进程，7/7）：轮换前原 token 200 → 轮换后旧 token 401、新 token 200 → 轮换瞬间 6 并发全 200 → config.json 写成非法 JSON 时新 token 仍 200 → 恢复后原 token 200 / 备选 401。
+
+### 7.3 状态写盘的 Windows 锁重试
+
+`writeFileAtomic()` 对 `EPERM` / `EBUSY` / `EACCES` / `EEXIST` 做 50/100/200/400ms 退避重试后才清理 tmp 并抛错。原因：Windows 实时防护会短暂持有刚写出的 tmp，`rename` 抛 EPERM，旧逻辑直接失败 → `state_save_failed` 每 90s 一条、重启后 `sleeping` 状态丢失。
+
+### 7.4 确定性取证脚本
+
+| 脚本 | 覆盖 | 预期 |
+|---|---|---|
+| `scripts/evidence-sleep.mjs`（已入库） | 陈旧心跳复活 / 无客户端不阻塞 / 新鲜心跳不唤醒 / sleeping 必唤醒 / wake 失败抛 503 | 8/8 通过，退出码 0 |
+| `unified-advisor-sleep/temp/token-rotate-evidence.mjs`（本地取证用） | token 轮换与并发（见 7.2） | 7/7 通过 |
+
+### 7.5 回归矩阵（2026-12-04 追加）
+
+| 场景 | 结果 |
+|---|---|
+| 陈旧心跳（30 分钟）→ 复活 | ✅ 单元级 8/8；真机侧页面被并行会话重开后走 already_awake 快路径（无 lease 失败） |
+| 无客户端（全新部署） | ✅ 立即 `already_awake`，不阻塞（selftest 26/26 依赖此条） |
+| token 轮换 | ✅ 旧 401 / 新 200 / 6 并发 200 / 非法 JSON 不崩 |
+| state.json 写入遇锁 | ✅ 退避重试；`state_save_failed` 未再复现 |

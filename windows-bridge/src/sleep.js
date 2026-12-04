@@ -362,9 +362,19 @@ export class SleepController {
 
   /** 新任务前调用：睡着就先唤醒，唤醒失败抛 503（不静默重试）。 */
   async ensureAwake(reason = 'task') {
+    // 2026-12-04 实测（req-000899）：没标 sleeping、但页面早就没了心跳时，这里直接
+    // touch 返回 already_awake，任务落在队列里没人取，240s 后静默超时。
+    // 所以「醒着」也必须用心跳证明：心跳新鲜才算醒，陈旧就走复活流程。
     if (!this.sleeping) {
-      this.touch(reason);
-      return { ok: true, already_awake: true };
+      const staleLimitMs = Math.max(15000, Number(this.cfg.tickMs || 0) * 3);
+      const age = this.heartbeatAgeMs();
+      // age === null = 从来没有客户端连过（全新部署 / selftest 内嵌服务）。
+      // 这种情况没有「页面已死」可言，不能为此阻塞 90s 等一个不存在的页面。
+      if (age === null || age <= staleLimitMs) {
+        this.touch(reason);
+        return { ok: true, already_awake: true, stale_heartbeat: false };
+      }
+      this.log('warn', 'wake_stale_heartbeat_from_awake', { reason, heartbeat_age_ms: age, stale_limit_ms: staleLimitMs });
     }
     const result = await this.wake({ reason });
     if (!result.ok) {

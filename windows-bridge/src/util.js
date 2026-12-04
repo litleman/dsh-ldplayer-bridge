@@ -117,11 +117,32 @@ export async function ensureDir(dir) {
   await fs.mkdir(dir, { recursive: true });
 }
 
-/** Atomic write: temp file in the same directory, then rename. */
+/**
+ * Atomic write: temp file in the same directory, then rename.
+ *
+ * 2026-12-04 实测：Windows 上杀软实时扫描刚写出的 tmp 时，rename 会抛
+ * `EPERM: operation not permitted, rename`. 台账日志里每 90s 一条
+ * `state_save_failed`。按业界做法加短退避重试（50/100/200/400ms）：
+ * 扫描窗口通常几十毫秒，重试即可；仍失败才真正抛给调用方。
+ */
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES', 'EEXIST']);
 export async function writeFileAtomic(file, data) {
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   await fs.writeFile(tmp, data, 'utf8');
-  await fs.rename(tmp, file);
+  let attempt = 0;
+  for (;;) {
+    try {
+      await fs.rename(tmp, file);
+      return;
+    } catch (error) {
+      if (!RENAME_RETRY_CODES.has(error.code) || attempt >= 4) {
+        await fs.rm(tmp, { force: true }).catch(() => {});
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50 * 2 ** attempt));
+      attempt += 1;
+    }
+  }
 }
 
 export function isoPlusSeconds(iso, seconds) {
