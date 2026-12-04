@@ -186,3 +186,4 @@
 | state.json 写入遇锁 | ✅ 退避重试；`state_save_failed` 未再复现 |
 | 10 分钟空闲自动休眠 | ✅ 2026-12-04T14:45:38Z `sleep_begin reason=idle_timeout` → 8s 后 `sleep_verified heartbeat_age=6` |
 | 休眠后手动唤醒 | ✅ `wake_begin` → `wake_ok elapsed_ms=4509`、`already_awake=false` |
+| 醒着但心跳陈旧 → 自愈复活（live，2026-12-04T14:52:25Z） | ✅ `force-stop mark.via` 后 28.7s 提交任务：`wake_stale_heartbeat_from_awake heartbeat_age_ms=28735 stale_limit_ms=15000` → `wake_begin task_created` → 96.7s 后 `wake_ok self_healed=true` → `task_created req-000902` → 0.5s 后 `task_leased` → 4.5s 后 `task_result succeeded reply_chars=2`，插件返回「链路」 |

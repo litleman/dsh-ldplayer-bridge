@@ -566,7 +566,7 @@ async function runBridgeAdvisor({ bridgeDir, payload, timeoutSeconds, sessionId,
     return { ok: false, error: `${prep.error}｜${prep.steps.join("；")}`, reply: "", task_id: "", woken: false, note_path: "" };
   }
   const bridgeConfig = readBridgeConfig(bridgeDir);
-  const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
+  const client = await loadClient(bridgeDir, { timeoutMs: 180000 });
   const budget = clampSeconds(timeoutSeconds, 180);
   const task = await client.createTask({
     text: payload,
@@ -726,7 +726,7 @@ function apply(ctx, config) {
             elapsed_ms: 0
           };
         }
-        const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
+        const client = await loadClient(bridgeDir, { timeoutMs: 180000 });
         const task = await client.createTask({
           action: "new-chat",
           text: "",
@@ -837,7 +837,7 @@ function apply(ctx, config) {
           };
         }
         const wakeNote = prep.sleeping ? "会话处于休眠，已自动唤醒后再发送。" : "";
-        const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
+        const client = await loadClient(bridgeDir, { timeoutMs: 180000 });
         const view = (note) => (wakeNote ? `${wakeNote}${note}` : note);
 
         if (args.new_chat === true) {
@@ -960,7 +960,7 @@ function apply(ctx, config) {
       },
       timeoutMs: 960000,
       async execute(args, exec) {
-        const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
+        const client = await loadClient(bridgeDir, { timeoutMs: 180000 });
         const { task, elapsedMs, error } = await waitForTask(
           client,
           args.task_id,
@@ -1139,7 +1139,7 @@ function apply(ctx, config) {
       },
       timeoutMs: 120000,
       async execute(args, exec) {
-        const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
+        const client = await loadClient(bridgeDir, { timeoutMs: 180000 });
         let result;
         try {
           result = await client.sleepNow({ reason: args.reason || "manual", force: args.force === true });
@@ -1188,7 +1188,7 @@ function apply(ctx, config) {
       },
       timeoutMs: 300000,
       async execute(args, exec) {
-        const client = await loadClient(bridgeDir, { timeoutMs: 20000 });
+        const client = await loadClient(bridgeDir, { timeoutMs: 180000 });
         let result;
         try {
           result = await client.wakeNow({
