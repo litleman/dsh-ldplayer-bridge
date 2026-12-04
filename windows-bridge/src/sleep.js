@@ -82,8 +82,18 @@ export class SleepController {
     };
   }
 
-  idleSeconds() {
-    const base = this.lastActiveAt ? Date.parse(this.lastActiveAt) : Date.parse(this.sleepingSince || nowIso());
+  /** 最近一次心跳距今多少毫秒；没有任何客户端时返回 null。 */
+  heartbeatAgeMs() {
+    const clients = this.store.listClients();
+    const newest = clients.reduce((acc, c) => {
+      const t = c.last_seen_at ? Date.parse(c.last_seen_at) : 0;
+      return t > acc ? t : acc;
+    }, 0);
+    if (!newest) return null;
+    return Math.max(0, Date.now() - newest);
+  }
+
+  idleSeconds() {    const base = this.lastActiveAt ? Date.parse(this.lastActiveAt) : Date.parse(this.sleepingSince || nowIso());
     if (!Number.isFinite(base)) return 0;
     return Math.max(0, Math.round((Date.now() - base) / 1000));
   }
@@ -212,9 +222,19 @@ export class SleepController {
    * 唤醒：放行长轮询 → 等页面可交互；超时自愈一次（reverse → 重开页面 → 心跳确认）。
    */
   async wake({ reason = 'manual', timeoutSeconds } = {}) {
+    // 2026-12-04 实测（gpt_wake 报「本来就是醒着的，最近心跳 7702s 前」）：
+    // 状态说醒着、心跳却早就死了时，直接返回 already_awake 会让调用方以为页面可用，
+    // 后续发消息必然等到超时。心跳陈旧就当作「假醒」，照常走复活流程。
+    const staleLimitMs = Math.max(15000, Number(this.cfg.tickMs || 0) * 3);
+    let reviving = false;
     if (!this.sleeping) {
-      this.touch('wake_noop');
-      return { ok: true, already_awake: true, self_healed: false, steps: [], sleep: this.summary() };
+      const age = this.heartbeatAgeMs();
+      if (age !== null && age <= staleLimitMs) {
+        this.touch('wake_noop');
+        return { ok: true, already_awake: true, self_healed: false, stale_heartbeat: false, steps: [], sleep: this.summary() };
+      }
+      reviving = true;
+      this.log('warn', 'wake_stale_heartbeat', { heartbeat_age_ms: age, stale_limit_ms: staleLimitMs, reason });
     }
     if (this.busy) return { ok: false, error: '另一条休眠/唤醒流程进行中。', steps: [], sleep: this.summary() };
 
@@ -238,7 +258,7 @@ export class SleepController {
       if (first.ok) {
         const elapsed = Date.now() - Date.parse(startedAt);
         this.log('info', 'wake_ok', { self_healed: false, elapsed_ms: elapsed });
-        return { ok: true, already_awake: false, self_healed: false, elapsed_ms: elapsed, steps, sleep: this.summary() };
+        return { ok: true, already_awake: false, self_healed: false, stale_heartbeat: reviving, elapsed_ms: elapsed, steps, sleep: this.summary() };
       }
 
       // 超时 → 完整自愈一次：adb reverse → 重开页面 → 再等一轮。
@@ -249,12 +269,12 @@ export class SleepController {
       steps.push({ step: `自愈后等待页面可交互（≤${timeout}s）`, ok: second.ok, detail: second.detail });
       if (second.ok) {
         this.log('info', 'wake_ok', { self_healed: true });
-        return { ok: true, already_awake: false, self_healed: true, elapsed_ms: Date.now() - Date.parse(startedAt), steps, sleep: this.summary() };
+        return { ok: true, already_awake: false, self_healed: true, stale_heartbeat: reviving, elapsed_ms: Date.now() - Date.parse(startedAt), steps, sleep: this.summary() };
       }
       this.lastError = `唤醒失败：${timeout}s 内页面未就绪，自愈一次后仍未就绪。${heal.error ? `自愈问题：${heal.error}` : ''}`;
       await this.persist(true);
       this.log('warn', 'wake_failed', { steps });
-      return { ok: false, error: this.lastError, self_healed: true, steps, sleep: this.summary() };
+      return { ok: false, error: this.lastError, self_healed: true, stale_heartbeat: reviving, steps, sleep: this.summary() };
     } finally {
       this.busy = false;
     }

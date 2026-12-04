@@ -360,9 +360,32 @@ export async function createBridgeServer({ config, stateFile, logFile, logger = 
 </body></html>`;
   }
 
+  // token 热更新（2026-12-04 实测 401）：config.json 被 dsh-bridge token --rotate 改过之后，
+  // 已经在跑的 serve 进程仍拿着启动时的旧 token，客户端怎么都 401。这里在内存值与请求头
+  // 不匹配时按 mtime 重读一次配置文件；读不到就沿用内存值，绝不因此拒绝服务。
+  let tokenFileMtime = 0;
+  function currentToken() {
+    const file = config.configPath;
+    if (!file) return config.token;
+    try {
+      const stat = fs.statSync(file);
+      if (stat.mtimeMs !== tokenFileMtime) {
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const next = typeof parsed.token === 'string' ? parsed.token.trim() : '';
+        if (next && next.length >= 32 && next !== config.token) {
+          config.token = next;
+          store.log('info', 'token_reloaded', { config_path: file, mtime_ms: Math.round(stat.mtimeMs) });
+        }
+        tokenFileMtime = stat.mtimeMs;
+      }
+    } catch { /* 读不到就沿用内存里的 token */ }
+    return config.token;
+  }
+
   function requireToken(req) {
     const supplied = req.headers['x-dsh-token'];
-    if (!tokenMatches(typeof supplied === 'string' ? supplied : '', config.token)) {
+    const expected = tokenMatches(typeof supplied === 'string' ? supplied : '', config.token) ? config.token : currentToken();
+    if (!tokenMatches(typeof supplied === 'string' ? supplied : '', expected)) {
       throw new HttpError(401, 'unauthorized', 'X-DSH-Token 缺失或不匹配。');
     }
   }
