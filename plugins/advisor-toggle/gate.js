@@ -210,6 +210,26 @@ export function openGate(state, { actor = 'assistant', done = false, journalCoun
   }
 }
 
+// 自动重开（2026-12-06 修「勾了自动重开却没生效」）：
+// 「GO 关了开关 → 执行 → 送审」这条链上，送审入口发现开关还关着时，如果模式是 auto、
+// 回执是 GO 自动关、代次未变、本轮确有被记录的改动，就直接重开再继续评审。
+// journalCount 由本函数内部按当前条数取，调用方不用（也不可能）拿到一个不变化的旧数字。
+export function autoReopen(state, { at = Date.now(), reason = 'auto-before-review' } = {}) {
+  if (!state || typeof state !== 'object') return { ok: false, code: 'bad-state', reason: '状态对象不可用' }
+  if (state.enabled === true) return { ok: false, code: 'already-on', reason: '开关已经是开的' }
+  if (gateMode(state) !== 'auto') {
+    return { ok: false, code: 'manual-mode', reason: '当前是 manual 模式：开关要由人工重新打开' }
+  }
+  const receipt = receiptOf(state)
+  if (!receipt || String(receipt.by || '') !== CLOSE_BY.auto) {
+    return { ok: false, code: 'no-receipt', reason: '不是 GO 自动关闭的开关，不自动重开' }
+  }
+  const opened = openGate(state, { actor: 'assistant', done: true, journalCount: journalCountOf(state), at })
+  if (!opened.ok) return opened
+  state.lastReopen = { ...state.lastReopen, auto: true, reason: String(opened.reason || reason) }
+  return { ok: true, code: 'reopened', reason: '', journalCount: journalCountOf(state), gate: gateView(state) }
+}
+
 // 模式切换：auto 只能由 GUI（胶囊上的勾选）写入，助手调用一律拒绝。
 // v15.1 修掉的自证洞：以前只要求调用方传 userConfirmed=true，而助手完全能自己传这个布尔值，
 // 「用户主动选择」形同虚设。现在切 auto 的唯一通道是浏览器侧的 POST /gate/mode（viaGui），

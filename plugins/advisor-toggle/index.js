@@ -18,7 +18,7 @@ import { promisify } from 'node:util'
 
 const run = promisify(execFile)
 import { bridgeConfig, resolveConfig, resolveHome } from './config.js'
-import { closeAfterGo, closeManual, gateMode, gateView, openGate, setGateMode } from './gate.js'
+import { autoReopen, closeAfterGo, closeManual, gateMode, gateView, openGate, setGateMode } from './gate.js'
 import { registerRoutes as buildRouteSpec } from './routes.js'
 import { makeRules } from './rules.js'
 import { makeTools } from './tools.js'
@@ -743,6 +743,16 @@ function enqueue(sessionId, job) {
 async function review(ctx, exec, phase, message) {
   const sessionId = sessionOf(exec)
   const state = stateOf(sessionId)
+  // 2026-12-06 修：auto 模式下「执行完成后自动重开」过去只是"允许重开"，还得调用方记得先手动
+  // open 一次；漏了就变成评审在本地被拒发、用户看到「勾了自动重开却没生效」。
+  // 现在送审入口自己补这一步：条件（auto 模式 + GO 自动关的回执 + 代次未变 + 本批有记录）全部
+  // 由 gate.js 复核，任何一项不满足就维持关闭并走下面的拒绝分支。
+  if (!state.enabled) {
+    const reopened = autoReopen(state, { at: Date.now() })
+    if (reopened.ok) {
+      await log(`advisor:gate-auto-reopened session=${sessionId} phase=${phase} journal=${reopened.journalCount}`)
+    }
+  }
   if (!state.enabled) {
     // 关着时不抛错（抛错会变成用户可见的失败、也会误导模型以为工具坏了），但也**不许静默**：
     // 以前这里 error 留空，工具渲染成「顾问没有返回」，把「没开开关」误报成「顾问挂了」，
@@ -2071,7 +2081,9 @@ export function apply(ctx, rawConfig = {}) {
       // 而重开开关发生在交付前，那时开关仍然是关的。旧实现在这里直接 return，导致 GO 关得下去、
       // 重开永远拿不到证据（gate.js:176 的 no-execution-evidence）。
       // 只记 executing/revising，且**仍然放行**：不改变 v12「门禁不拦截工具」的语义。
-      if (phase === 'executing' || phase === 'revising') {
+      // 2026-12-06 修：advisor_gate 是控制面工具，它自己**不能记账**——否则每次 open 都会先把
+      // journal 加一，再拿调用方那个旧数字比对，journal-mismatch 永远成立，手动重开结构性死锁。
+      if ((phase === 'executing' || phase === 'revising') && !GATE_STATE_TOOLS.has(name)) {
         let version = state.version || ''
         try {
           version = await contentVersion({ maxAgeMs: 0 })
@@ -2411,6 +2423,7 @@ export const __test = {
   closeAfterGo,
   closeManual,
   openGate,
+  autoReopen,
   setGateMode,
   isVersionTrusted: () => versionTrusted,
   resetVersionCache: () => {

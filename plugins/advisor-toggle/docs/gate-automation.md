@@ -177,6 +177,28 @@ node scripts/gate-live-open.mjs open --url http://127.0.0.1:57194 --session <id>
   （一次 `pwsh` 跑测试就记一条）。所以 `open --journal-count N` 里的 N 必须在**同一次调用内**读取后立刻使用，
   否则你读到 11、发请求时已经是 12，服务端会以 `journal-mismatch` 拒绝。拿它跟"我改了几个文件"对账是错的。
 
+## 7.1 自动重开（2026-12-06 修复「勾了自动重开却没生效」）
+
+**故障**：用户在胶囊上勾了「执行后自动重开」，但下一轮送审时开关仍是关的，评审在本地就被拒发，
+返回「开关已关闭：评审没有发出」，链路根本没碰顾问。原因不是模式没记住，而是**送审入口从不自己重开**——
+`auto` 模式过去只是"允许"重开，真正重开要靠调用方（助手）记得先手动 open 一次，漏了就表现为"没生效"。
+
+**现在的行为**：`review()` 在发现开关关着时，先尝试一次**自动重开**（`gate.js` 的 `autoReopen`），条件与 `openGate` 完全一致：
+
+| 条件 | 不满足时 |
+| --- | --- |
+| 模式是 `auto` | `manual-mode`：保持关闭，提示由人重开 |
+| 回执是 GO 自动关（`by: go-autoclose`） | `no-receipt` / `not-auto-closed`：保持关闭 |
+| 关闭后状态代次未变 | `state-changed`：保持关闭 |
+| 本批确实有被记录的改动（journal ≥ 1） | `no-execution-evidence`：保持关闭 |
+| 由插件自己取当前 journal 条数，不需要调用方传 | — |
+
+重开成功后写日志 `advisor:gate-auto-reopened`、记 `lastReopen.auto=true`，然后**继续本次送审**（plan 与 review 都走这条路）。
+这条修复把「执行 → 送审」之间的手工步骤去掉了；auto 的开机仍然是用户在胶囊上勾选（`/gate/mode`，助手无权代选）。
+
+**顺带修掉的死锁**：`advisor_gate` 自己原先也在执行阶段记账，于是每次 open 都把 journal 加一，再拿调用方读到的旧数字比对，
+`journal-mismatch` 永远成立——手动重开结构性不可能成功。现在控制面工具（`advisor_gate`）不再记账。
+
 ## 8. 实测记录（v15.1，2026-12-04）
 
 环境：DSH GUI `http://127.0.0.1:57776`，会话 `session-b9bc949d-dd55-4b2f-82e3-30157820c5d0`；

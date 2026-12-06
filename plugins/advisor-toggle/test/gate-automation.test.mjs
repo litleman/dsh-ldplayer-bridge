@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
 const mod = await import('../index.js')
-const { stateOf, DEFAULTS, gateMode, gateView, closeAfterGo, closeManual, openGate, setGateMode } = mod.__test
+const { stateOf, DEFAULTS, gateMode, gateView, closeAfterGo, closeManual, openGate, setGateMode, autoReopen } = mod.__test
 
 const FAKE_CTX = {
   get: (name) =>
@@ -154,7 +154,76 @@ test('setGateMode：非法模式拒绝；auto 只能走 GUI 手势（助手自�
   assert.equal(gateView(state).userConfirmedAt.mode, 'auto', 'gateView 要能看到这份证据')
 })
 
-// ---- 端到端：真跑 review 的 plan GO 分支，验证插件自己把开关关了 ----
+// ---- 自动重开（2026-12-06 修「勾了自动重开却没生效」）----
+// 事故：auto 模式下开关被 GO 自动关掉后，送审工具发现开关关着，直接在本地拒发，
+// 用户看到「勾了自动重开却没生效」，而管家（助手）也没意识到要先手动 open。
+function autoModeClosed() {
+  const state = goState()
+  setGateMode(state, 'auto', { actor: 'user', viaGui: true, source: 'capsule' })
+  const closed = closeAfterGo(state, { phase: 'plan', planId: 'plan-1' })
+  assert.equal(closed.ok, true)
+  return state
+}
+
+test('autoReopen：auto 模式 + GO 自动关 + 有执行记录 → 自己重开，不需要调用方给 journalCount', () => {
+  const state = autoModeClosed()
+  assert.equal(state.enabled, false)
+  const result = autoReopen(state, { at: 1700000001000 })
+  assert.equal(result.ok, true)
+  assert.equal(result.code, 'reopened')
+  assert.equal(state.enabled, true, '重开后开关必须真的打开')
+  assert.equal(state.gateReceipt, null, '回执要被消费掉，不能重复利用')
+  assert.equal(state.lastReopen.auto, true, '要能看出这次是自动重开')
+  assert.equal(result.journalCount, state.journal.length, '返回的条数要与当前一致')
+})
+
+test('autoReopen 的四条拒绝：manual 模式 / 不是 GO 关的 / 没有执行记录 / 根本没关', () => {
+  const manual = goState()
+  closeAfterGo(manual, { phase: 'plan', planId: 'plan-1' })
+  assert.equal(autoReopen(manual).code, 'manual-mode')
+  assert.equal(manual.enabled, false)
+
+  const manualClose = goState()
+  setGateMode(manualClose, 'auto', { actor: 'user', viaGui: true, source: 'capsule' })
+  closeManual(manualClose, { reason: '人工关' })
+  assert.equal(manualClose.enabled, false)
+  assert.equal(autoReopen(manualClose).code, 'no-receipt')
+
+  const noEvidence = autoModeClosed()
+  noEvidence.journal = []
+  assert.equal(autoReopen(noEvidence).code, 'no-execution-evidence')
+  assert.equal(noEvidence.enabled, false)
+
+  const stillOn = goState()
+  setGateMode(stillOn, 'auto', { actor: 'user', viaGui: true, source: 'capsule' })
+  assert.equal(autoReopen(stillOn).code, 'already-on')
+})
+
+test('端到端：auto 模式下被 GO 关掉后，直接 review 会先自动重开再真的发出评审（不是本地拒发）', async () => {
+  await withBridge('VERDICT: GO\n\n验收通过。', async () => {
+    const sessionId = 'gate-auto-reopen'
+    const state = stateOf(sessionId)
+    state.enabled = true
+    state.verdict = 'GO'
+    state.phase = 'executing'
+    state.activePlanId = 'plan-1'
+    state.grant = { planId: 'plan-1', sessionId }
+    setGateMode(state, 'auto', { actor: 'user', viaGui: true, source: 'capsule' })
+    assert.equal(closeAfterGo(state, { phase: 'plan', planId: 'plan-1' }).ok, true)
+    assert.equal(state.enabled, false, '前置：开关已被 GO 自动关掉')
+    // 模拟「执行阶段确实动过文件」：真实链路上这由 pre-execute 记账（事故现场是 16 条）。
+    state.journal.push({ toolName: 'write', params: { path: 'src/a.js' }, purpose: 'advisory-autoclosed' })
+
+    const result = await mod.__test.review(FAKE_CTX, fakeExec(sessionId), 'review', '交付内容')
+    assert.equal(result.error, '', '不许返回「开关已关闭：评审没有发出」')
+    assert.equal(result.verdict, 'GO')
+    // review GO 会再次自动关（这是 v15 的设计），所以看回执原因才能证明这次评审确实发出去了。
+    assert.equal(state.gateReceipt.by, 'go-autoclose')
+    assert.equal(state.gateReceipt.reason, 'review-go')
+    assert.equal(state.gateReceipt.phase, 'review')
+  })
+})
+
 async function withBridge(reply, fn) {
   const server = http.createServer((req, res) => {
     req.resume()
