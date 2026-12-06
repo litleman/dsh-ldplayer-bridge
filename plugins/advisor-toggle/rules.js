@@ -23,6 +23,7 @@ export function makeRules(DEP) {
     sep,
     workspacePath,
     isReadOnly,
+    classifyTool,
     PATH_BOUNDED_TOOLS,
     PATH_OPTION_TOOLS,
     pathTargets,
@@ -179,24 +180,103 @@ export function makeRules(DEP) {
     }
   }
 
+  // —— P0（2026-12-06 用户裁决）：免许可的「只读 / 跑测试」命令 ——
+  // 只回答一个问题：这条命令是不是纯只读取证，或跑测试/构建。
+  // 形态表复用 SHELL_DENY_PATTERNS（带重定向、管道、分号、PowerShell 写 cmdlet、下载、node -e 的一律不算），
+  // git 的写参数再单独拦一道（`--output` 这类能让只读子命令写盘的参数）。
+  // 定位：这是**免许可档**的判断，不是沙箱；doc 里如实写「形态策略，不限制副作用」。
+  const GIT_READ_SUBS = new Set(SHELL_VERBS.get('git').subs)
+  const GIT_WRITE_FLAGS = /(^|\s)(--output|--ext-diff|--textconv|--config-env|-c|-O|-o)(\s|=|$)/
+  function classifyFreeShell(command) {
+    const text = String(command || '').trim()
+    if (!text) return { free: false, why: 'empty-command' }
+    let body = text
+    // 与 shellPolicy 保持一致：允许恰好一个 R3 取证前缀（剥掉后再判，避免分号把自己判死）。
+    const ENV_PREFIX = "$env:R3_GO='1'; "
+    if (body.startsWith(ENV_PREFIX)) body = body.slice(ENV_PREFIX.length)
+    for (const [re, why] of SHELL_DENY_PATTERNS) {
+      if (re.test(body)) return { free: false, why }
+    }
+    if (SHELL_GIT_WRITE.test(body)) return { free: false, why: 'git-write' }
+    const tokens = body.split(/\s+/)
+    const verb = String(tokens[0] || '').toLowerCase()
+    if (verb === 'git') {
+      const sub = String(tokens[1] || '').toLowerCase()
+      if (!GIT_READ_SUBS.has(sub)) return { free: false, why: 'git-subcommand-not-allowed' }
+      if (GIT_WRITE_FLAGS.test(body)) return { free: false, why: 'git-write-flag' }
+      return { free: true, kind: 'read' }
+    }
+    if (verb === 'node') {
+      const isTest = tokens.includes('--test')
+      const isCheck = tokens.includes('--check')
+      if (!isTest && !isCheck) return { free: false, why: 'node-not-test' }
+      // 测试目标只允许落在工作区内：`node --test C:\任意\文件` 相当于执行任意代码。
+      const ws = workspacePath()
+      for (const t of tokens.slice(1)) {
+        if (t.startsWith('-')) continue
+        const raw = t.replace(/^['"]|['"]$/g, '')
+        if (!raw || !isAbsolute(raw)) continue
+        if (!ws || !targetInside(resolve(raw), [ws])) return { free: false, why: 'test-target-outside-workspace' }
+      }
+      return { free: true, kind: isTest ? 'test' : 'read' }
+    }
+    if (verb === 'npm' || verb === 'pnpm') {
+      const sub = String(tokens[1] || '').toLowerCase()
+      if (sub === 'test' || sub === 'run') return { free: true, kind: sub === 'test' ? 'test' : 'build' }
+      return { free: false, why: 'npm-subcommand-not-allowed' }
+    }
+    if (verb === 'npx') return { free: true, kind: 'build' }
+    if (verb === 'python' || verb === 'py') {
+      if (String(tokens[1] || '').toLowerCase() === '-m') return { free: true, kind: 'test' }
+      return { free: false, why: 'python-not-m' }
+    }
+    if (verb === 'tsc' || verb === 'eslint') return { free: true, kind: 'build' }
+    return { free: false, why: 'verb-not-allowed' }
+  }
+
   // —— 门禁判定的拒绝文案与构造器 ——
   const DENY_TEXT = {
     disabled: '顾问开关没有打开。',
     'unknown-session': '顾问门禁：识别不出当前会话，无法确认授权，已拒绝。',
-    paused: '（v12 仅提示，不拦截）上一轮评审未通过。按评审意见改完方案后重新 advisor_plan 提交修订版；交付前仍需一次 advisor_review 的 GO。',
+    paused: '顾问门禁：顾问开关处于暂停（上一轮评审未通过或续期被拒）。只读取证、记账留痕与跑测试仍可用；按评审意见改完方案后重新 advisor_plan 提交修订版，交付前仍需一次 advisor_review 的 GO。',
     'shell-policy': '顾问门禁：这条 shell 命令不符合受限形态策略（只允许 node --test、npm/pnpm test|run build、git 只读子命令等）。注意：形态策略不限制副作用，测试与构建属“经授权的任意代码执行”。',
-    'phase-not-executing': '顾问门禁：当前阶段没有执行授权（需要先 advisor_plan 拿到 GO；收尾阶段只读）。',
-    'plan-mismatch': '顾问门禁：授权不属于当前计划（或计划号缺失），已作废。请重新 advisor_plan。',
-    'version-mismatch': '顾问门禁：版本不可信（git 不可用或内容摘要对不上），不允许复用旧授权。',
-    'grant-expired': '顾问门禁：本批授权已过期（或期限字段不可信），需要重新 advisor_plan。',
-    'quota-exhausted': '顾问门禁：本批授权的额度/续期次数已用完，需要 advisor_renew 或重新 advisor_plan。',
-    'tool-snapshot-mismatch': '顾问门禁：工具集变化（插件重载/新装工具），上一批授权已作废，请重新 advisor_plan。',
-    'path-not-allowed': '（v12 仅提示，不拦截）这次写入的目标路径不在这批计划的 allowedPaths 里（或计划没声明路径）。若确实需要，请在 advisor_plan 里用 allowed_paths 声明。',
-    'shell-not-declared': '（v12 仅提示，不拦截）命令类工具没有在计划里声明 allow_shell=true。声明的是"允许执行命令"，不保证写入范围，风险写在 docs/threat-model.md。',
+    'phase-not-executing': '顾问门禁：当前阶段没有执行授权（需要先 advisor_plan 拿到 GO；收尾阶段只读）。只读取证、记账留痕、只读诊断命令与跑测试不受此限制，现在就能用。',
+    'plan-mismatch': '顾问门禁：授权不属于当前计划（或计划号缺失）。只读取证、记账留痕、只读诊断命令（git status/diff/log 等）与跑测试现在就能用；要写文件请在 advisor_plan 里声明 allowed_paths 与 allow_shell，或由你关闭开关（关闭态＝按已批准的计划自由执行）。',
+    'version-mismatch': '顾问门禁：版本不可信（git 不可用或内容摘要对不上），不允许复用旧授权。只读取证与跑测试不受影响；要写请重新 advisor_plan。',
+    'grant-expired': '顾问门禁：本批授权已过期（或期限字段不可信），需要重新 advisor_plan。只读取证与跑测试不受影响。',
+    'quota-exhausted': '顾问门禁：本批授权的额度/续期次数已用完，需要 advisor_renew 或重新 advisor_plan。只读取证与跑测试不受影响。',
+    'tool-snapshot-mismatch': '顾问门禁：工具集变化（插件重载/新装工具），上一批授权已作废，请重新 advisor_plan。只读取证与跑测试不受影响。',
+    'path-not-allowed': '顾问门禁：这次写入的目标路径不在这批计划的 allowedPaths 里（或计划没声明路径）。若确实需要，请在 advisor_plan 里用 allowed_paths 声明；只读取证与跑测试不受影响。',
+    'shell-not-declared': '顾问门禁：命令类工具没有在计划里声明 allow_shell=true。只读诊断命令与跑测试不在此列（免许可）；真需要执行写盘类命令时，请在 advisor_plan 里声明 allow_shell。',
+    'permit-frozen': '顾问门禁：这一轮评审还在进行（本批许可临时冻结），为避免"评审看到的一版"和"实际交付的一版"对不上，写入暂缓。只读取证、记账与跑测试不受影响；等评审结论回来后即可继续。',
+  }
+
+  // 拒绝自带出路（P0）：每个 reason 给出「下一步该做什么」，模型不必靠猜。
+  // 文案见 DENY_TEXT，这里的 kind 是给调用方/工具回执用的结构化字段。
+  const REMEDY = {
+    'plan-mismatch': 'plan',
+    'phase-not-executing': 'plan',
+    'shell-not-declared': 'declare-exec',
+    'path-not-allowed': 'declare-path',
+    'quota-exhausted': 'renew',
+    'grant-expired': 'plan',
+    'version-mismatch': 'plan',
+    'tool-snapshot-mismatch': 'plan',
+    'unknown-session': 'ask-user',
+    paused: 'plan',
+    'permit-frozen': 'wait',
+    'shell-policy': 'read-only',
   }
 
   function deny(reason, extra = {}) {
-    return { allow: false, reason, why: reason, message: DENY_TEXT[reason] || '顾问门禁：已拒绝。', ...extra }
+    return {
+      allow: false,
+      reason,
+      why: reason,
+      message: DENY_TEXT[reason] || '顾问门禁：已拒绝。',
+      remedy: REMEDY[reason] || '',
+      ...extra,
+    }
   }
 
   function finitePositive(value) {
@@ -207,12 +287,33 @@ export function makeRules(DEP) {
   // 调用方显式传 trusted 时以传入值为准；不传才回落到动态读取的 versionTrusted()。
   function evaluateDecision(state, name, currentVersion, now = Date.now(), { trusted = versionTrusted(), params = null } = {}) {
     if (!state || !state.enabled) return { allow: true, why: 'off' }
-    if (isReadOnly(name)) return { allow: true, why: 'read-only' }
+    // 单一动作分类（R1/R2）：read/record 是免许可档，exec 走 shell 形态策略，write 走路径授权。
+    // 分类表在 index.js 里只有一份（classifyTool），这里不维护第二份名单。
+    const kindOf = typeof classifyTool === 'function'
+      ? (name) => classifyTool(name)
+      : (name) => (isReadOnly(name) ? 'read' : 'write')
+    if (kindOf(name) === 'read') return { allow: true, why: 'read-only' }
+    if (kindOf(name) === 'record') return { allow: true, why: 'record' }
+    // P0（2026-12-06）：只读诊断命令与跑测试**免许可**——不看在不在执行/修订阶段、有没有 grant。
+    // 这一条必须排在阶段/许可判定之前：诊断被当作施工拦，正是 12-06 死锁的直接原因。
+    if (SHELL_TOOLS.has(name)) {
+      const cmd = params && (params.command || params.script || params.cmd || params.input)
+      if (typeof cmd === 'string' && cmd.trim() !== '') {
+        const free = classifyFreeShell(cmd)
+        if (free.free) return { allow: true, why: free.kind === 'read' ? 'read-only-shell' : 'free-shell', free: free.kind }
+      }
+    }
     if (state.unknownSession) return deny('unknown-session')
     if (state.paused) return deny('paused', { verdict: state.verdict || '' })
     // v11.3：`revising`（审核未通过后的修正期）与 executing 同等可写；delivering 只读。
     if (state.phase !== 'executing' && state.phase !== 'revising') {
       return deny('phase-not-executing', { phase: state.phase || 'idle' })
+    }
+    // P1（R7 送审冻结）：评审在飞时冻结本批许可——中途写入会让「评审看到的那一版」与实际交付脱钩。
+    // 冻结由 review() 设置、在 finally 里解冻；这里再兜一道：超过 10 分钟仍未解冻视为陈旧，不再拦。
+    if (state.grantFrozen) {
+      const frozenAt = Number(state.grantFrozen.at || 0)
+      if (frozenAt > 0 && now - frozenAt < 10 * 60 * 1000) return deny('permit-frozen', { why: 'review-in-flight' })
     }
 
     const g = state.grant
@@ -409,6 +510,8 @@ export function makeRules(DEP) {
     SHELL_DENY_PATTERNS,
     SHELL_GIT_WRITE,
     DENY_TEXT,
+    REMEDY,
+    classifyFreeShell,
     deny,
     finitePositive,
     shellPolicy,

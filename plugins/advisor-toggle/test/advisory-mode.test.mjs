@@ -1,5 +1,6 @@
-// v12：门禁只做记录与提醒，**不拦截**工具（用户 2026-11-24 裁决）。
-// 这条测试直接驱动真实的 tools/pre-execute 监听器，证明它一定放行。
+// 2026-12-06 裁决（R5）：检查范围改由**开关单控**——开关开着，每个非交付阶段都按动作分档判定；
+// 开关关着才是"全放"。这与 v12（2026-11-24「门禁只做提醒」）相反，是用户看到两极死锁后的明确选择：
+// 关开关本身就意味着"我知道我在绕过检查"。
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -28,7 +29,7 @@ const cases = [
   ['decompress', { toFile: 'C:/Windows/Temp/leak.md' }],
 ]
 
-test('v12：任何非只读工具都不再被 deny（advisory only）', async () => {
+test('R5：开关开着但没有授权时，写类工具被拒且文案给出路（不再"只记录不拦"）', async () => {
   const { ctx, handlers } = fakeCtx()
   mod.apply(ctx, {})
   const handler = handlers.get('tools/pre-execute')
@@ -38,16 +39,18 @@ test('v12：任何非只读工具都不再被 deny（advisory only）', async ()
     const sessionId = `adv-${name}`
     const state = stateOf(sessionId)
     state.enabled = true
-    // 故意不给任何 grant / 许可：旧版本这里会 deny，v12 必须放行。
+    state.phase = 'idle'
+    // 故意不给任何 grant / 许可：旧实现在 idle 会 advisory 放行，R5 之后必须拒绝。
     const exec = fakeExec(sessionId, name, args)
     let nextCalled = 0
     const out = await handler(exec, async () => {
       nextCalled += 1
       return undefined
     })
-    assert.equal(nextCalled, 1, `${name} 必须继续执行`)
-    assert.notEqual(out?.kind, 'deny', `${name} 不应再被门禁拒绝`)
-    assert.ok(state.advisory || state.enabled, 'advisory 记录应存在或状态保留')
+    assert.equal(nextCalled, 0, `${name} 不该继续执行`)
+    assert.equal(out?.kind, 'deny', `${name} 应被拒绝`)
+    assert.match(String(out?.reason), /只读/, '拒绝文案要说清"只读还能用"')
+    assert.match(String(out?.reason), /advisor_plan/, '拒绝文案要给出第一条出路')
   }
 })
 

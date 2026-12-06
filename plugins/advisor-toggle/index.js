@@ -773,6 +773,13 @@ async function review(ctx, exec, phase, message) {
     }
   }
   return enqueue(sessionId, async () => {
+    // P1（R7）：送审期间冻结本批许可。评审给出的结论只对"它看到的那一版"成立，
+    // 如果评审在飞时还能继续写，就等于让"已批准的内容"和"实际交付的内容"脱钩。
+    // 冻结只影响写入（只读 / 记账 / 诊断测试不受影响），并在 finally 里无条件解冻——
+    // 无论评审成功、被拒还是抛错，都不会把会话永久锁死（这是 P0 死锁的教训）。
+    state.grantFrozen = state.grant
+      ? { at: Date.now(), planId: String(state.grant.planId || ''), id: String(state.grant.id || '') }
+      : null
     try {
       return await reviewLocked(ctx, exec, sessionId, state, phase, message)
     } catch (error) {
@@ -792,6 +799,8 @@ async function review(ctx, exec, phase, message) {
         noGoStreak: state.noGoStreak,
         notePath: '',
       }
+    } finally {
+      state.grantFrozen = null
     }
   })
 }
@@ -1189,7 +1198,7 @@ async function auditIsolation(stateName = 'executing', scopeName = 'root', detai
     if (decision && decision.allow) allowed.push(name)
     else denied.push(name)
   }
-  const allowedWritable = allowed.filter((name) => !isReadOnly(name))
+  const allowedWritable = allowed.filter((name) => !isFreeActionTool(name, probeParams))
   const selfWriteTools = allowedWritable.filter((name) => SELF_TOOLS.has(name))
   const hostWritableAllowed = allowedWritable.filter((name) => !SELF_TOOLS.has(name))
   const writableAllowCount = hostWritableAllowed.length
@@ -1230,7 +1239,7 @@ async function writeSurface(stateName = 'executing') {
   for (const name of names) {
     if (evaluateDecision(probe, name, 'x', now, { trusted: true, params: probeParams }).allow) allowed.push(name)
   }
-  const allowedWritable = allowed.filter((name) => !isReadOnly(name))
+  const allowedWritable = allowed.filter((name) => !isFreeActionTool(name, probeParams))
   const selfWriteTools = allowedWritable.filter((name) => SELF_TOOLS.has(name))
   const hostWritableAllowed = allowedWritable.filter((name) => !SELF_TOOLS.has(name))
   return {
@@ -1616,8 +1625,14 @@ async function reviewLocked(ctx, exec, sessionId, state, phase, message) {
     // 计划阶段没拿到 GO 也照样可以改文件（顾问不该阻止正常改动）。
     state.reviewVerdict = verdict
     state.reviewIssues = Array.isArray(state.reviewIssues) ? state.reviewIssues : []
-    if (phase === 'review') {
+    if (phase === 'review' && state.grant) {
       state.phase = 'revising'
+    } else if (phase === 'review') {
+      // P0（2026-12-06）：评审被驳回、但本会话从没拿到过许可时，**不能**把阶段推进
+      // 「唯一会被检查的 executing/revising」——那正是 12-06 的死锁：无许可 + 受检阶段 = 全锁。
+      // 这里保持原阶段（通常是 idle，门禁按既有语义不检查），改法回到 advisor_plan；
+      // revisingHint 只是给胶囊/回执看的提示，不参与任何判定。
+      state.revisingHint = true
     }
     if (state.grant) {
       state.grant.purpose = phase === 'review' ? 'repair' : state.grant.purpose
@@ -1664,6 +1679,40 @@ async function reviewLocked(ctx, exec, sessionId, state, phase, message) {
     // v15：工具回执里带上开关现状，模型能立刻看到「GO → 开关已自动关闭」，
     // 不用再调 advisor_state 才发现门禁已经变了。
     gate: gateView(state),
+  }
+}
+
+// 记账留痕类工具（P0，2026-12-06 用户裁决）：写的是「关于工作的元数据」，不是工作产物。
+// 它们**不**进 READ_ONLY（READ_ONLY 的语义是「不改任何状态」，已被 test/ 钉死），
+// 而是单列一档：任何阶段、有没有授权都免许可，但**不记账、不占额度**——
+// 否则这些条目会污染 journal 条数，让「执行完成」的证据门槛失真。
+const RECORD_TOOLS = new Set(['memory', 'dtodo', 'todo_write'])
+
+// 单一动作分类表（R1/R2）：read / record / write / exec 四档只在这里定义一次。
+// 规则层（rules.js）与钩子都调它，不再各自维护名单——两套名单必然漂移（S4）。
+// 说明：read 与 record 是免许可档；exec 走 shell 形态策略（诊断/测试也是免许可，见 classifyFreeShell）；
+// write 走路径授权。未知工具一律按 write 处理（失败关闭）。
+function classifyTool(name) {
+  const tool = String(name || '')
+  if (isReadOnly(tool)) return 'read'
+  if (RECORD_TOOLS.has(tool)) return 'record'
+  if (SHELL_TOOLS.has(tool)) return 'exec'
+  return 'write'
+}
+
+// 免许可「动作」分类（P0）：工具是不是**以只读/记账/诊断形态**运行。
+// 与 isReadOnly 的分工：isReadOnly 答"这个工具永远不改状态"；这里还要看**参数**——
+// 同一个 pwsh，`git status` 是诊断、`git commit` 是写。审计的「可写放行数」必须按后者算，
+// 否则一条只读命令会让画像显示成"没有授权也能写"，把审计结论带偏。
+function isFreeActionTool(name, params) {
+  if (isReadOnly(name) || RECORD_TOOLS.has(name)) return true
+  if (!SHELL_TOOLS.has(name)) return false
+  const cmd = params && (params.command || params.script || params.cmd || params.input)
+  if (typeof cmd !== 'string' || cmd.trim() === '') return false
+  try {
+    return Boolean(classifyFreeShell(cmd).free)
+  } catch {
+    return false
   }
 }
 
@@ -1714,6 +1763,33 @@ const STATE_VIEW_FIELDS = [
   'stateVersion', 'generation', 'authEpoch', 'activePlanId', 'sessionId',
   'allowShell', 'workspaceState',
 ]
+// P1（R9）：提交计划时的预检。它不拦任何事，只把"这份声明覆盖不到什么"提前说出来。
+// 真实摩擦来自 e5f12871：GO 之后跑测试被 test-target-outside-plan 挡住，白等一轮往返。
+function planPrecheck(state, plan = {}) {
+  const paths = Array.isArray(plan.paths) ? plan.paths.filter(Boolean).map(String) : []
+  const allowShell = Boolean(plan.allowShell)
+  const warnings = []
+  // 1) 声明了 allow_shell 却一个路径都没写：执行期但凡要落盘（产物、截图、临时文件）就会被拦。
+  if (allowShell && paths.length === 0) {
+    warnings.push('声明了允许执行命令，但没有声明任何可写路径：命令行产生的文件仍会被拒绝。')
+  }
+  // 2) 跑测试通常要读工作区根（测试遍历）、可能要写 test/ 或临时目录：都没覆盖就提前提示。
+  if (allowShell) {
+    const coversRoot = paths.some((p) => p === '.' || p === '' || p === '/' || String(p).trim() === '')
+    const coversTest = paths.some((p) => /(^|[\\/])(test|tests|spec)([\\/]|$)/i.test(String(p)))
+    if (!coversRoot && !coversTest) {
+      warnings.push('允许执行命令但没覆盖 test/tests 目录：跑测试可能因目标不在声明路径内被拒（只需在 allowed_paths 里补上即可）。')
+    }
+  }
+  // 3) 绝对路径不会生效：声明按工作区相对路径解释。
+  for (const p of paths) {
+    if (/^[a-zA-Z]:[\\/]/.test(p) || p.startsWith('\\\\')) {
+      warnings.push(`路径 "${p}" 是绝对路径：声明按工作区相对路径解释，它会被当成非法声明。`)
+    }
+  }
+  return { ok: warnings.length === 0, warnings, paths, allowShell }
+}
+
 function stateView(state) {
   const out = {}
   for (const k of STATE_VIEW_FIELDS) out[k] = state[k] === undefined ? null : state[k]
@@ -1732,6 +1808,13 @@ function stateView(state) {
   out.journalCount = Array.isArray(state.journal) ? state.journal.length : 0
   // v15：开关自动控制的状态（模式 / 关闭回执 / 是否该送审），供 advisor_gate 与脚本读。
   out.gate = gateView(state)
+  // P1（R6）：口径写进状态本身，避免"关闭态到底算不算额度"靠口头约定。
+  // 关闭时门禁完全不参与判定：不检查、不记账、不占额度，只留工具调用日志（可追溯、不可核对）。
+  out.scope = state.enabled
+    ? (state.grantFrozen
+        ? '评审进行中：写入冻结，只读 / 记账 / 诊断测试可用'
+        : '开关开着：每个非交付阶段都按动作分档判定；写入需要本批许可')
+    : '开关关着：不检查、不记账、不占额度（只留工具调用日志）'
   return out
 }
 
@@ -1790,6 +1873,8 @@ const {
   SHELL_DENY_PATTERNS,
   SHELL_GIT_WRITE,
   DENY_TEXT,
+  REMEDY,
+  classifyFreeShell,
   deny,
   finitePositive,
   shellPolicy,
@@ -1805,6 +1890,7 @@ const {
   sep,
   workspacePath,
   isReadOnly,
+  classifyTool,
   PATH_BOUNDED_TOOLS,
   PATH_OPTION_TOOLS,
   pathTargets,
@@ -2025,6 +2111,7 @@ export function apply(ctx, rawConfig = {}) {
       stateOf,
       sessionOf,
       normalizeAllowedPaths,
+      planPrecheck,
       review,
       renew,
       askAdvisor,
@@ -2054,7 +2141,7 @@ export function apply(ctx, rawConfig = {}) {
     if (!name) return next()
     const sessionId = sessionOf(exec)
     const state = stateOf(sessionId)
-    if (isReadOnly(name)) return next()
+    if (isReadOnly(name) || RECORD_TOOLS.has(name)) return next()
     // v15（2026-12-03 审核）：交付阶段的只读白名单**不能跟着开关一起失效**。
     // GO 自动关开关之后 state.enabled 是 false，而 delivering 阶段本来就只读；
     // 这段判定必须放在 `!state.enabled` 之前，否则「自动关开关」等于顺手放开写入
@@ -2074,6 +2161,9 @@ export function apply(ctx, rawConfig = {}) {
           }
         }
       }
+      // P1（R1）：交付阶段由 deliveryTarget 单独把关——review GO 之后许可本来就被清空，
+      // 再让它掉进许可判定只会在交付期把合法写入判成 plan-mismatch。这里显式放行。
+      return next()
     }
     if (!state.enabled) {
       // v15.1（2026-12-04 实测死锁修复）：GO 自动关开关之后 enabled 是 false，但执行阶段的审计
@@ -2102,15 +2192,11 @@ export function apply(ctx, rawConfig = {}) {
     }
     const currentVersion = await contentVersion({ maxAgeMs: 0 })
     state.version = currentVersion
-    // GIT-A：阶段化门禁——拦不拦由 phase 决定，不由开关决定。
-    const enforcing = phase === 'executing' || phase === 'revising'
-    if (!enforcing) {
-      state.advisory = { at: Date.now(), tool: name, reason: 'phase-advisory', why: phase, text: '' }
-      await log(`advisor:advisory session=${sessionId} tool=${name} phase=${phase} mode=record-only`)
-      journalAppend(state, { toolName: name, params: paramsOfExec(exec), versionBefore: currentVersion, purpose: 'advisory' })
-      return next()
-    }
-    // AUDIT_READY 护栏：审计不可用时，执行/整改阶段不启动新的受保护操作。
+    // P1（R5）：检查范围改由开关单控——走到了这里说明开关是开着的，那么**每个非交付阶段**
+    // 都要判，不再按阶段豁免。旧实现里 idle/planning/paused 走"只记录不拦"，等于"没计划时
+    // 完全没有门禁、有计划没授权时全锁"，两极都由阶段决定，这才是死锁的结构性来源。
+    // 阶段是否允许写由 rules.js 的 phase-not-executing 统一裁决（单一入口 R1）。
+    // AUDIT_READY 护栏：审计不可用时，不启动新的受保护操作。
     if (!(await ensureAuditReady())) {
       await log(`host:tool-blocked session=${sessionId} tool=${name} reason=audit-unavailable phase=${phase}`)
       return { kind: 'deny', reason: '顾问审计系统不可用（AUDIT_READY=false）：执行阶段不启动无持久审计的操作。' }
@@ -2154,7 +2240,11 @@ export function apply(ctx, rawConfig = {}) {
         return next()
       }
       await log(`host:tool-blocked session=${sessionId} tool=${name} reason=${decision.reason || '-'} why=${decision.why || '-'} phase=${phase}`)
-      return { kind: 'deny', reason: decision.message || '顾问授权校验未通过' }
+      // P1：把结构化出路一起交给宿主/模型——光有 message 时，模型只看得到"被拒"，
+      // 看不到"下一步该做什么"，于是又回到"猜着试"的循环。
+      const denied = { kind: 'deny', reason: decision.message || '顾问授权校验未通过' }
+      if (decision.remedy) denied.remedy = String(decision.remedy)
+      return denied
     }
     if (decision.allow) {
       state.deniedStreak = 0
@@ -2170,38 +2260,24 @@ export function apply(ctx, rawConfig = {}) {
         )
       }
       // 写入日志：先用"当前版本"补上一条的 after（形成可核对的链），再记本次。
+      // P0：免许可档（只读取证 / 跑测试）不写 journal——journal 是「真的动过手」的证据，
+      // 一条 `git status` 不该让 openGate 的 journalCount 门槛提前满足。
       const prev = state.journal?.[state.journal.length - 1]
       if (prev && !prev.versionAfter) prev.versionAfter = String(currentVersion || '').slice(0, 12)
-      journalAppend(state, {
-        toolName: name,
-        params: paramsOfExec(exec),
-        versionBefore: currentVersion,
-        purpose: decision.why === 'finalize' ? 'finalize' : 'execute',
-      })
+      if (decision.why !== 'read-only-shell' && decision.why !== 'free-shell') {
+        journalAppend(state, {
+          toolName: name,
+          params: paramsOfExec(exec),
+          versionBefore: currentVersion,
+          purpose: decision.why === 'finalize' ? 'finalize' : 'execute',
+        })
+      }
       return next()
     }
-    // v12：**门禁不再拦截工具**。策略判定只作为提醒与记录（用户明确要求：
-    // 计划阶段的正常改动不能被封；是否完成由交付前的 advisor_review 决定）。
-    // 这里保留判定结果是为了 /state 与日志可追溯，不再返回 deny。
-    state.advisory = {
-      at: Date.now(),
-      tool: name,
-      reason: String(decision.reason || ''),
-      why: String(decision.why || ''),
-      text: String(decision.message || ''),
-    }
-    await log(
-      `advisor:advisory session=${sessionId} tool=${name} reason=${decision.reason || '-'} why=${decision.why || '-'} phase=${state.phase}`,
-    )
-    const prev = state.journal?.[state.journal.length - 1]
-    if (prev && !prev.versionAfter) prev.versionAfter = String(currentVersion || '').slice(0, 12)
-    journalAppend(state, {
-      toolName: name,
-      params: paramsOfExec(exec),
-      versionBefore: currentVersion,
-      purpose: 'advisory',
-    })
-    return next()
+    // 不可达：上面 !decision.allow 已经返回、allow 已 next()。留一条显式失败关闭，
+    // 防止将来有人改动判定返回形状后静默放行（旧 v12 的"只记录不拦"代码块已删除）。
+    await log(`host:tool-blocked session=${sessionId} tool=${name} reason=decision-shape-unknown`)
+    return { kind: 'deny', reason: '顾问门禁：判定结果形状异常，已按失败关闭处理。' }
   })
 
   // 交付提醒：拿到了执行批次的 GO，但还没对「当前版本」做 advisor_review 时，
@@ -2354,6 +2430,12 @@ export { capabilityText, DEFAULTS }
 export const __test = {
   evaluateDecision,
   shellPolicy,
+  classifyFreeShell,
+  classifyTool,
+  planPrecheck,
+  isFreeActionTool,
+  REMEDY,
+  RECORD_TOOLS,
   extractIssues,
   stateView,
   SHELL_TOOLS,

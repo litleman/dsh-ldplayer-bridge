@@ -119,15 +119,17 @@
 | 层 | 字段 | 含义 |
 | --- | --- | --- |
 | 要不要评审 | `enabled` | 用户开关，跟会话走 |
-| 走到哪一步 | `phase` | `idle` → `planning` → `executing` →（review GO）`delivering`；HOLD/NO-GO → `paused` |
-| 现在能写什么 | `grant`（执行许可）/ `finalizePermit`（收尾许可） | 执行许可按批次签发；收尾许可只允许用 `advisor_finalize_note` 新建文档，用完即焚 |
+| 走到哪一步 | `phase` | `idle` →（plan GO）`executing` →（review HOLD/NO-GO 且已有许可）`revising` →（review GO）`delivering`；`paused` 是**独立布尔** `state.paused`，不是 phase 取值 |
+| 现在能写什么 | `grant`（执行许可） | 按批次签发；review GO 时作废（v11 起不再有收尾许可 `finalizePermit`） |
+
+> 阶段、拒绝原因、开关重开、许可额度与 journal 口径的现态以 [docs/lifecycle-authoritative.md](docs/lifecycle-authoritative.md) 为准；本节的阶段链曾写成 `idle → planning → executing → delivering；HOLD/NO-GO → paused`，与代码不符（`rules.js:309`、`index.js:1570/1607/1629`）。
 
 - **`paused` 不是"被否决"**：它表示本批执行暂停、需要按意见改完方案后重新 `advisor_plan`。拒绝文案里明确写了这句话，并禁止"重试同一个调用"。
 - **续期不重置累计额度**：`advisor_renew` 只在闲置超时/额度用完、且 `renewalCount < maxRenewals`（默认 3）、`totalUsed < totalOpsPerPlan`（默认 600）、未过 `totalDeadline`（默认 4 小时）时可用；续期只顺延时间与当前窗口额度。
 - **收尾阶段是纯只读（v11）**：review GO 之后只把 `phase` 设为 `delivering` 并记 `advisor:delivering … mode=read-only`，**不再签发任何写许可**。`advisor_finalize_note` 与 `finalizeCreate/trustedRoots/relUnderRoot` 已整体删除——原因是 Windows 上的 Node 只有路径式 `fs.open()`，「父目录已被验证」与「创建文件」之间存在无法消除的 TOCTOU（父目录可能被换成指向外部的 junction）。提交与写文档请在关掉开关后自己完成。
 - **插件不再写工作区文件**：现在只有 4 处固定路径写入（日志、评审笔记、审计报告），清单见 `docs/write-surface.md`；`test/no-write-surface.test.mjs` 会拦"写面回潮"。
-- **写入日志（journal）是事后检测，不是事前阻止**：每个被放行的写操作记 `planId / 工具 / 目标路径 / 前后版本`，`/state.journal` 可查；`journalAudit()` 会指出没有对应记录的路径链。**缺记录不等于合法**——写入成功但 journal 落盘前崩溃、或存在不经过 journal 的写入口时，记录会缺失，必须按可疑处理。它让计划外改动"可发现"，但不构成"没有越权写"的证明。
-- **版本漂移放行 ≠ 内容完整性保证**：`granted-drift` 只表示「内容摘要变了，但 planId 与工具快照没变」，解决的是"同一批活执行中必然改文件"。它不保证改的都在计划范围内，也无法区分"我改的"和"别人改的"。要真正收紧需要让 permit 携带 `allowedPaths[]`，那是待做项；`untrusted-`（git 不可用）一律拒绝。
+- **写入日志（journal）是事后检测，不是事前阻止**：每个被放行的写操作记 `planId / 工具 / 目标路径 / 前后版本`，`/state.journal` 可查；`journalAudit()` 会指出没有对应记录的路径链。**缺记录不等于合法**——journal 只存在内存里（不落盘，进程重启或插件重载即失），或存在不经过 journal 的写入口时，记录会缺失，必须按可疑处理。它让计划外改动"可发现"，但不构成"没有越权写"的证明。
+- **版本漂移放行 ≠ 内容完整性保证**：`granted-drift` 只表示「内容摘要变了，但 planId 与工具快照没变」，解决的是"同一批活执行中必然改文件"。它不保证改的都在计划范围内，也无法区分"我改的"和"别人改的"。路径级收紧已由 permit 携带 `allowedPaths[]` 承担（`makeGrant`）；`untrusted-`（git 不可用）一律拒绝。
 
 ### 唯一授权审计（`GET /api/advisor-toggle/isolation`）
 
@@ -167,7 +169,7 @@
 - 开关（按会话保存）+ 三态显示 + 每 5 秒刷新 + 长按 3 秒应急解除。
 - `advisor_plan` / `advisor_review` / `advisor_renew`，走真实 Bridge，`VERDICT` 只认开头。
 - `tools/pre-execute` 门禁、执行批次语义、失效/降级/自锁三条兜底路径。
-- 三态阶段（executing / paused / delivering）、收尾许可、累计额度与续期上限、写入日志。
+- 阶段集合（`idle` / `executing` / `revising` / `delivering`，另加独立的 `paused` 布尔）、路径级授权、累计额度与续期上限、写入日志。
 - `agent/pre-step` 交付提醒（版本变了就催 `advisor_review`）。
 - 版本指纹排除副作用路径；每会话评审串行化；笔记路径穿越校验。
 
@@ -330,3 +332,45 @@ node tools/audit.mjs --round 3 --timeout 900         # 真发
 4. 保留 HOLD/NO-GO 的语义解释。
 
 回归测试：`test/prompt-format.test.mjs`（4 条）——新句式在位、`HOLD 表示不新建授权` 在位、旧句式 `请在第一行给出机读结论` 已移除、`parseVerdict` 仍只扫前 8 行且首个命中即返回。
+
+## P0（2026-12-06）：动作分四档，诊断不再吃许可
+
+事故：开关开着、处于修订期、没有任何授权时，连 `git status` 都跑不了；而验收方要求「先补证据才发许可」，形成
+「要许可 → 先出证据 → 要命令 → 先要许可」的环。
+
+改法（三处，彼此独立，任一失效都不会再闭死）：
+
+1. **动作分四档**（`rules.js` 的 `classifyFreeShell` + `index.js` 的 `RECORD_TOOLS`）：
+   | 档 | 典型动作 | 授权 | 记账 |
+   | --- | --- | --- | --- |
+   | 只读 | 读文件、搜索、查状态 | 免许可（一直如此） | 不写 journal |
+   | 记账 | 记忆、待办 | 免许可（新增） | 不写 journal、不占额度 |
+   | 诊断/测试 | `git status/diff/log/show`、`node --test`、`npm/pnpm test\|run`、`npx tsc/eslint`、`python -m` | 免许可（新增） | 不写 journal、不占额度 |
+   | 施工 | 其余写工具与写盘命令 | 按计划授权 | 写 journal、占额度 |
+2. **评审 HOLD 不再擅自改阶段**（`review` 的 HOLD 分支）：会话从没拿到过许可时，不再把阶段推进到唯一会被检查的
+   `revising`；改法回到 `advisor_plan`（`state.revisingHint` 只是提示，不参与判定）。
+3. **拒绝自带出路**（`DENY_TEXT` + `deny()` 的 `remedy`）：每条拒绝都写明「现在还能做什么、要写该怎么办」。
+
+边界（别把它当沙箱）：诊断/测试档只按**命令形态 + 参数**判定，不做隔离；`node --test` 的绝对路径目标必须落在工作区内，
+其余命令仍是「经授权的任意代码执行」。shell 通道上凡是能通过形态策略的命令，现在都属于免许可档——
+所以隔离审计（`/isolation`、`/state` 的写面画像）按 `isFreeActionTool()` 统计，只读形态不再被算成写通道。
+
+回归测试：`test/free-actions.test.mjs`（8 条，纯函数）+ `test/free-tier-hook.test.mjs`（3 条，直接驱动 `tools/pre-execute`）。
+
+## P1（2026-12-06）：单一判定入口、开关单控、送审冻结、计划预检
+
+P0 止住了死锁，但判定仍然分在两处（钩子看阶段、规则看许可），且"没计划时全放、有计划没授权时全锁"的两极仍由阶段决定。P1 把这几件事一次收干净：
+
+| 改动 | 做了什么 | 影响 |
+| --- | --- | --- |
+| R1/R2 单一入口 | 动作分类只在 `index.js` 的 `classifyTool()` 定义一次（`read`/`record`/`exec`/`write`，未知按 `write`），注入 `rules.js`；钩子删掉自己的阶段豁免（`enforcing` 块），所有许可判定只剩 `evaluateDecision` 一处 | 不再有"钩子放行、规则拒绝"的两套逻辑 |
+| R5 开关单控 | 开关开着 → 每个非交付阶段都判；关着 → 不检查、不记账、不占额度 | 旧语义"没计划时完全没门禁"消失，换来"开着就一定有门禁" |
+| R7 送审冻结 | `review()` 在评审在飞时冻结本批许可（`state.grantFrozen`），`finally` 无条件解冻；超 10 分钟的陈旧冻结自动失效 | 评审看到的那一版 = 实际交付的那一版；评审卡住也不会把执行永久锁死 |
+| R9 计划预检 | `advisor_plan` 提交时就检查"声明了命令却没写路径 / 没覆盖 test 目录 / 写了绝对路径"，结果附在 `precheck` 字段 | 少一次"GO 之后才发现跑不了"的往返 |
+| R6 口径写进状态 | `/state` 新增 `scope` 字段，直说当前是"不检查"还是"每阶段都判"还是"评审冻结中" | 不用再靠口头约定猜口径 |
+| 拒绝带出路 | `permit-frozen` 等新原因都有 `remedy`（`wait`/`plan`/`declare-path`/`read-only`），并且**真的传给宿主**：钩子返回 `{kind:'deny', reason, remedy}`；同时删掉了三条还写着「v12 仅提示，不拦截」的过期文案 | 拒绝文案天然回答"现在还能做什么" |
+| 文档权威化 | 新建 `docs/lifecycle-authoritative.md`（唯一权威，8 节 + 冲突声明），`v11.3-soft-gate.md` / `v15-ticket-lifecycle.md` / `threat-model.md` 顶部加"历史文档"横幅；`README.md` 三处外科式更正（阶段链、三态、journal 是否落盘、`allowedPaths` 早已实现） | 14 处文档矛盾收敛到一处可查 |
+
+交付阶段仍是独立的一道：`delivering` 由 `deliveryTarget()` 按路径白名单把关（review GO 之后许可已被清空），不走许可判定——这是**有意为之的第二道闸**，不是漏判。
+
+回归测试：`test/p1-gate.test.mjs`（5 条：分类单表 / 冻结拒写但放行诊断 / 陈旧冻结自动失效 / 计划预检三类提示 / 关闭态口径）；`test/advisory-mode.test.mjs` 第一条按 R5 改为"开着但无授权 → 拒 + 给出路"。整套 311 项，310 通过、1 跳过、0 失败。

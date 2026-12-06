@@ -1,3 +1,5 @@
+> ⚠️ 历史文档（2026-12-06 前）：其中涉及阶段/重开/许可生命周期的描述以 docs/lifecycle-authoritative.md 为准。
+
 # 威胁模型（threat model）
 
 范围：`plugins/advisor-toggle`（顾问开关）。版本：v0.3 之后（完整 64 位摘要 + 计划号 + 工具快照 + 浏览器 nonce）。

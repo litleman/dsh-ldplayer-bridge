@@ -30,7 +30,11 @@ test('executing：只读工具全放行，宿主写工具被放行、插件自�
   assert.equal(audit.state, 'executing')
   assert.equal(audit.probeSource, 'live')
   assert.deepEqual(audit.selfWriteTools, [], 'v11 插件不再有任何写工具')
-  assert.ok(audit.hostWritableAllowed.includes('pwsh'))
+  assert.ok(audit.allowed.includes('pwsh'), '只读形态的 shell 仍应出现在放行集合里')
+  // P0（2026-12-06）：审计里的探针命令是 `git status`——免许可档的只读形态。
+  // 它**能跑**，但不构成"可写放行"，否则画像会把诊断通道算成写通道。
+  assert.equal(audit.hostWritableAllowed.includes('pwsh'), false, '只读形态的 shell 不算写面')
+  assert.ok(audit.hostWritableAllowed.includes('write'), '真实写工具仍应计入写面')
   assert.equal(audit.writableAllowCount, audit.hostWritableAllowed.length)
   assert.equal(audit.ok, true)
   assert.ok(audit.allowed.includes('read'), '只读工具必须出现在放行集合里')
@@ -58,7 +62,7 @@ test('root 与 session 分别取表，不互相冒充', async () => {
   withTools({
     definitions: (scope) => {
       seen.push(scope)
-      return scope ? [{ name: 'session_only_write' }] : [{ name: 'pwsh' }]
+      return scope ? [{ name: 'session_only_write' }] : [{ name: 'write' }]
     },
   })
   const root = await auditIsolation('executing', 'root')
@@ -66,7 +70,7 @@ test('root 与 session 分别取表，不互相冒充', async () => {
   assert.equal(seen.length, 2)
   assert.equal(seen[0], undefined, 'root 取表时不传 scope')
   assert.ok(seen[1], 'session 取表时必须传会话作用域')
-  assert.deepEqual(root.hostWritableAllowed, ['pwsh'])
+  assert.deepEqual(root.hostWritableAllowed, ['write'])
   assert.deepEqual(session.hostWritableAllowed, ['session_only_write'])
 })
 
@@ -74,7 +78,8 @@ test('注册表里新增的写工具自动进入放行集合（无需改测试�
   withTools({ definitions: () => [...HOST_TOOLS, { name: 'write_extra_thing_zzz' }] })
   const audit = await auditIsolation('executing', 'root')
   assert.ok(audit.hostWritableAllowed.includes('write_extra_thing_zzz'))
-  assert.equal(audit.writableAllowCount, 5)
+  // P0：探针命令是免许可的只读形态，pwsh 不再计入写面，所以是 4（write/edit/plugin_manager/新工具）。
+  assert.equal(audit.writableAllowCount, 4)
 })
 
 test('注册表为空：complete=false 并说明原因，不能冒充"审计通过"', async () => {

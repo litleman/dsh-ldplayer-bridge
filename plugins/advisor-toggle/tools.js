@@ -55,7 +55,16 @@ export function makeTools(DEP) {
               const state = stateOf(sessionOf(exec))
               state.planPaths = normalizeAllowedPaths(args?.allowed_paths)
               state.planShell = Boolean(args?.allow_shell)
-              return review(ctx, exec, 'plan', args.message)
+              // P1（R9）：提交计划时就预检声明能不能覆盖诊断/测试——否则 GO 之后才发现
+              // 测试目标落在声明路径之外，会出现「批准了却跑不了」，白白多一轮往返。
+              const precheck = typeof planPrecheck === 'function'
+                ? planPrecheck(state, { allowShell: state.planShell, paths: state.planPaths })
+                : null
+              const result = await review(ctx, exec, 'plan', args.message)
+              if (precheck && Array.isArray(precheck.warnings) && precheck.warnings.length > 0) {
+                return { ...result, precheck }
+              }
+              return result
             },
           }),
         ),
